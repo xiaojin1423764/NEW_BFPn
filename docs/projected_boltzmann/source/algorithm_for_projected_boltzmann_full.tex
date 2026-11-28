@@ -1,0 +1,2641 @@
+\documentclass[11pt,a4paper,fontset=fandol]{ctexart}
+\usepackage[margin=2.0cm]{geometry}
+\usepackage{amsmath,amssymb,bm,mathtools}
+\usepackage{booktabs,array,longtable,tabularx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{microtype}
+\usepackage{graphicx}
+
+\hypersetup{
+  unicode=true,
+  pdfencoding=auto,
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue,
+  pdftitle={线性 Boltzmann 方程的 GPU 并行离散公式与实现}
+}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45em}
+\tracinglostchars=0
+\hbadness=10000
+\hfuzz=100pt
+\newcommand{\dd}{\,\mathrm d}
+\newcommand{\vct}[1]{\bm{#1}}
+\newcommand{\jump}[1]{[\![#1]\!]}
+\newcommand{\avg}[1]{\{\!\{#1\}\!\}}
+\newcommand{\q}{q}
+\newcommand{\R}{\mathbb R}
+\lstset{
+  basicstyle=\ttfamily\small,
+  frame=single,
+  breaklines=true,
+  columns=fullflexible,
+  showstringspaces=false
+}
+
+\title{线性 Boltzmann 方程的 GPU 并行离散公式与实现\\
+\large 基于 2504.00340v1 与现有 CUDA 求解器实现思路}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{center}
+  {\bfseries 原始待求方程}\par
+  \vspace{0.5em}
+  \begin{equation}
+    \includegraphics[width=\textwidth]{../assets/5b17e9abf81054c0709c02e767a2ba4_no_number.jpg}
+    \tag{1}
+  \end{equation}
+  \vspace{0.35em}
+  {\small 图 1：题图给出的线性 Boltzmann 输运方程（式 (1)）}
+\end{center}
+\vspace{0.4em}
+
+\begin{center}
+  {\bfseries 原论文采用的小角近似方程（对应 2504.00340v1 式 (8)）}
+\end{center}
+\vspace{-0.4em}
+\begin{equation}
+\begin{aligned}
+ \frac{\partial\psi}{\partial x}
+ +u\frac{\partial\psi}{\partial y}
+ +v\frac{\partial\psi}{\partial z}
+ ={}&\rho\frac{\sigma_{tr}}2
+ \left(\frac{\partial^2}{\partial u^2}
+ +\frac{\partial^2}{\partial v^2}\right)\psi
+ +\rho\frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi\bigr)\\
+ &+\frac{\rho}{2}\frac{\partial^2}{\partial E^2}
+ \bigl(T(\vct r,E)\psi\bigr)
+ +\int_{4\pi}\int_E^\infty
+ \sigma_{c,s}\psi\,\dd u'\dd v'\dd E'
+ -\sigma_{c,t}(\vct r,E)\psi .
+\end{aligned}
+\tag{2}
+\end{equation}
+\begin{center}
+  {\small 该方程采用 Fermi--Eyges 小角近似；本文第 8 节的 DST 快速路径对应此方程的角扩散项。}
+\end{center}
+\vspace{0.5em}
+
+\section*{1. 文档目标与总体算法}
+
+本文针对题图中的线性 Boltzmann 方程给出一套可直接映射到 GPU 的确定性算法。
+算法以 Zhang、Bai、Tang 的深度分裂框架为基础，但不是对论文程序的逐行复现。
+下列实现选择来自现有 GPU 求解器
+\texttt{transport\_formula\_text\_fonts.pdf} 中已经使用或验证的计算结构：
+
+\begin{equation*}
+\begin{array}{llll}
+\text{子步} & \text{离散方法} & \text{深度推进} & \text{GPU 并行单位}\\
+\hline
+\mathcal E & P^1\text{-DG/SIPG 能量离散} & \text{CN} &
+  (y,z,u,v)\text{ lane}\\
+\mathcal T & \text{MUSCL 有限体积} & \text{显式 Heun} &
+  (g,\ell,u,v,y,z)\text{ 网格点}\\
+\mathcal A & \text{完整度量角扩散} & \text{CN} &
+  (g,\ell,y,z)\text{ 角平面}\\
+\mathcal C & \text{灾变散射源} & \text{端点中心化} &
+  \text{输出能量 tile}\times\text{lane}
+\end{array}
+\end{equation*}
+
+一个完整深度步长记为 $\Delta x$。对每个粒子分量使用
+\begin{equation}
+  \boxed{
+  \Psi^{n+1}
+  =
+  \mathcal E_{\Delta x/2}
+  \mathcal T_{\Delta x/2}
+  \mathcal A_{\Delta x}
+  \mathcal T_{\Delta x/2}
+  \mathcal E_{\Delta x/2}\Psi^n
+  } .                                                        \tag{3}
+\end{equation}
+其中 $\mathcal E$ 和 $\mathcal A$ 使用隐式 CN，$\mathcal T$ 不使用论文 Remark 3
+中的隐式 CN，而采用显式二阶 predictor--corrector。这样横向输运不需求解大规模
+$YZ$ 线性系统，适合 GPU 上规则 stencil kernel。
+
+本文保留题图中的完整角算子。该算子不是可分离的常系数拉普拉斯算子，因此主算法不使用
+论文中的正弦变换直接对角化。第 8 节另外给出小角近似下的 separable real DST 快速路径；
+只有明确接受 Fermi--Eyges 近似时才可启用。
+
+\section*{1A. 给 PDE 初学者的阅读导览}
+
+这一节先不追求推导，而是回答“程序到底在算什么”。把粒子束想成许多粒子沿深度
+$x$ 向前走。每个粒子还有三个标签：横向位置 $(y,z)$、方向 $(u,v)$、能量 $E$。
+因此未知量不是一条曲线，而是一个六维表格
+\[
+  \psi=\psi(x,y,z,u,v,E).
+\]
+在一个固定的深度 $x$，程序保存这张表；推进一个 $\Delta x$，就得到下一张表。最终
+我们关心的剂量只是这张高维表经过方向、能量和横向位置积分后的一个低维结果。
+
+\subsection*{1A.1 为什么可以把 $x$ 当作“时间”}
+
+原方程中 $x$ 只出现一阶导数 $\partial_x$，而 $y,z,u,v,E$ 是状态变量。这和常微分方程
+\[
+  \frac{dY}{dt}=F(Y,t)
+\]
+在形式上相同：把 $t$ 换成深度 $x$，就能从入口 $x=0$ 逐步求到出口 $x=L_x$。
+这不是把空间真的变成了时间，而是选择了一个方便的“推进方向”。因此“时间步长”在本文
+实际是深度步长 $\Delta x$，单位是长度；稳定性和误差都要按深度来理解。
+
+\subsection*{1A.2 一张图式的算法路线}
+
+每个完整深度步都按下面的顺序处理。符号 $E,T,A,C$ 分别表示能量变化、横向输运、角度
+扩散和灾变散射：
+
+\begin{center}
+\fbox{\parbox{0.92\textwidth}{
+入口数据 $\longrightarrow$ 能量半步 $E/2$
+ $\longrightarrow$ 横向半步 $T/2$
+ $\longrightarrow$ 角扩散 $A$
+ $\longrightarrow$ 横向半步 $T/2$
+ $\longrightarrow$ 能量半步 $E/2$
+ $\longrightarrow$ 输出数据}}
+\end{center}
+
+这叫 Strang 分裂。它的含义不是把物理过程分开模拟，而是在很短的 $\Delta x$ 内，
+先后近似执行几个过程；半步的对称排列使整体误差通常达到二阶。若只执行一个完整的
+顺序 $E\to T\to A$，一般只能得到一阶分裂误差。
+
+\subsection*{1A.3 只需掌握的三个数值概念}
+
+\begin{enumerate}
+\item \textbf{有限差分/有限体积：} 用相邻网格点的差商近似导数。例如
+$(\psi_{p+1}-\psi_p)/\Delta y$ 是 $\partial_y\psi$ 的一阶近似；有限体积则先算界面通量，
+再用“流入减流出”得到一个网格单元的变化。
+\item \textbf{有限元/DG：} 在一个小区间内不用一个点值，而用几个基函数的系数表示
+整段曲线。本文的 $\psi_g^1$ 是平均水平，$\psi_g^2$ 是斜率信息；相邻能量组允许不连续，
+所以称为不连续 Galerkin（DG）。
+\item \textbf{隐式与显式：} 显式方法用旧值直接算新值，便宜但受 CFL 限制；隐式方法
+把新值也放进方程，需要解线性系统，但对扩散和能量过程更稳。本文横向输运用显式
+Heun，能量和角扩散用隐式 Crank--Nicolson（CN）。
+\end{enumerate}
+
+一个最简单的类比是平流方程 $\psi_x+a\psi_y=0$：它只会把图形以速度 $a$ 向 $y$ 方向搬运。
+若 $a>0$，界面值应从左侧取（上风）；若 $a<0$，应从右侧取。第 6 节的 MUSCL 通量
+就是在这个基础上加入斜率重构，以减少数值扩散。
+
+\subsection*{1A.4 符号速查}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{>{\bfseries}p{2.3cm}X}
+\toprule
+符号 & 初学者可采用的解释\\
+\midrule
+$x$ & 粒子束前进的深度；算法的推进变量\\
+$(y,z)$ & 横向位置；决定剂量在平面内如何铺开\\
+$(u,v)$ & 方程中的方向变量；$u,v$ 越大，偏离主轴越多\\
+$E$ & 粒子能量；阻止本领使它总体向低能移动\\
+$S$ & 阻止本领，表示单位深度平均损失多少能量\\
+$T$ & 能量涨落系数，表示能量损失的扩散/展宽\\
+$\sigma_{c,t}$ & 灾变碰撞总损失率\\
+$\sigma_{c,s}$ & 从输入能量/方向转移到输出状态的散射核\\
+$\rho$ & 材料密度；会同时缩放能量和角度过程\\
+$\q$ & 原方程中的角度系数 $1+u^2+v^2$\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section*{2. 连续方程与计算域}
+
+令
+\begin{equation}
+ \q(u,v)=1+u^2+v^2,\qquad
+ \vct G(u,v)=\frac1{\sqrt{\q}}
+ \begin{pmatrix}
+ 1+u^2&uv\\ uv&1+v^2
+ \end{pmatrix},\qquad
+ \vct w=(u,v)^T .                                            \tag{4}
+\end{equation}
+题图方程可写为
+\begin{align}
+ \partial_x\psi
+={}&-u\partial_y\psi-v\partial_z\psi
+ +\frac{\rho\sigma_{tr}}2\q^{3/2}
+ \nabla_{\vct w}\cdot
+ \left[\vct G\nabla_{\vct w}(\sqrt\q\,\psi)\right] \notag\\
+ &+\rho\sqrt\q\,\partial_E(S\psi)
+ +\frac{\rho\sqrt\q}{2}\partial_E^2(T\psi)
+ +\mathcal C[\psi]-\sigma_{c,t}\sqrt\q\,\psi,                    \tag{5}\\
+ \mathcal C[\psi](\vct r,\vct w,E)
+={}&\int_{\mathcal U}\int_E^{E_{\max}}
+ \sigma_{c,s}(\vct r,\vct w',E'\to\vct w,E)
+ \q(\vct w')^{-1}\psi(\vct r,\vct w',E')
+ \dd E'\dd\vct w'.                                          \tag{6}
+\end{align}
+
+计算域取
+\begin{equation}
+\begin{aligned}
+ 0\le x\le L_x,\qquad &(y,z)\in\mathcal Y,\\
+ (u,v)\in\mathcal U=[u_{\min},u_{\max}]\times[v_{\min},v_{\max}],\qquad
+ &E\in[E_{\min},E_{\max}].
+\end{aligned}                                                \tag{7}
+\end{equation}
+
+\subsection*{2.1 把连续方程逐项翻译成物理过程}
+
+式 (5) 可以先只看成一个“变化率平衡式”：左边是粒子沿深度前进时的总变化，右边是
+几种机制共同造成的变化。下面的解释比公式更重要，因为实现时每一项都对应一个独立
+kernel 或一个独立的线性算子。
+
+\begin{center}
+\begin{tabularx}{\textwidth}{>{\bfseries}p{3.3cm}X}
+\toprule
+方程项 & 直观含义及数值处理\\
+\midrule
+$-u\partial_y\psi-v\partial_z\psi$ & 方向为 $(u,v)$ 的粒子在横向平面移动。它不改变粒子
+能量，只把分布搬到相邻的 $y,z$ 网格；第 6 节用上风通量和 MUSCL--Heun。\\
+$\rho\sqrt q\,\partial_E(S\psi)$ & 连续的能量损失。粒子从高能组流向低能组，像一条沿
+$E$ 轴向左的输运方程；第 4 节用 DG 和上风迹。\\
+$\rho\sqrt q\,\partial_E^2(T\psi)/2$ & 能量损失的随机波动，会把原本窄的能谱展宽；它是
+扩散项，使用 SIPG 和隐式 CN。\\
+$\rho\sigma_{tr}q^{3/2}D_G\psi/2$ & 角度扩散。多次小碰撞使方向逐渐散开，但总粒子数不应
+凭空增加；第 7 节用保持自伴结构的 $Q^1$ 弱式离散。有限角域采用零 Dirichlet 边界时，
+边界会产生可控的粒子流失，因此验证时应把边界耗散与内部非物理增益区分开。\\
+$\mathcal C[\psi]$ & 灾变散射源：某个输入能量和方向的粒子跳到另一个状态，因此给目标
+状态加源；第 5 节只把主粒子作为一次散射源。\\
+$-\sigma_{c,t}\sqrt q \psi$ & 灾变碰撞损失：从当前状态离开的粒子数，表现为负的局部衰减。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+注意“损失”和“沉积”不是同一个概念。$-\sigma_{c,t}\psi$ 只说明粒子离开当前状态；
+它转移的能量可能进入二次粒子，也可能在低能截断处计入沉积。第 10 节会把这两部分
+合并，避免重复计算。
+
+\section*{3. 散射分量与耦合推进}
+
+\subsection*{3.1 主粒子和二次粒子}
+
+面向 GPU 实现时，默认只显式保存主粒子 $\psi_p$ 和一次灾变散射粒子 $\psi_s$：
+\begin{equation}
+ \psi\simeq \psi_p+\psi_s.                                           \tag{8}
+\end{equation}
+它们满足
+\begin{align}
+ \partial_x\psi_p&=\mathcal L \psi_p,\qquad \psi_p(0)=\psi_{\rm in},
+                                                               \tag{9}\\
+ \partial_x\psi_s&=\mathcal L \psi_s+\mathcal C[\psi_p],
+ \qquad \psi_s(0)=0,                                             \tag{10}
+\end{align}
+其中
+\begin{align}
+\mathcal L\psi={}&-u\partial_y\psi-v\partial_z\psi
++\frac{\rho\sigma_{tr}}2\q^{3/2}
+\nabla_{\vct w}\cdot[\vct G\nabla_{\vct w}(\sqrt\q \psi)]\notag\\
+&+\rho\sqrt\q\,\partial_E(S\psi)
++\frac{\rho\sqrt\q}{2}\partial_E^2(T\psi)
+-\sigma_{c,t}\sqrt\q \psi.                                     \tag{11}
+\end{align}
+若一次散射不足，可用完全相同的程序继续计算
+\begin{equation}
+ \partial_x \psi_k=\mathcal L\psi_k+\mathcal C[\psi_{k-1}],\qquad
+ \psi_k(0)=0,\quad k=2,3,\ldots.                                \tag{12}
+\end{equation}
+但每增加一阶都需要一套相空间状态或重新流式读取上一阶，显存和 I/O 成本近似线性增长。
+
+\subsection*{3.2 一个 Strang 步中的主/次粒子次序}
+
+为避免式 (15) 中的算子符号过于抽象，下面按式 (5) 的原始字母把它们写开。在一个能量子步内，$(x,y,z,u,v)$
+保持固定，只沿 $E$ 方向更新。因此能量算子只包含式 (5) 中的阻止本领、能量涨落和
+灾变碰撞损失三项：
+\begin{align}
+ (L_E \psi)(\vct r,\vct w,E)
+ :={}&\rho(\vct r)\sqrt{\q(\vct w)}\,
+       \partial_E\!\left[S(\vct r,E)\psi(\vct r,\vct w,E)\right] \notag\\
+ &+\frac{\rho(\vct r)\sqrt{\q(\vct w)}}{2}
+       \partial_E^2\!\left[T(\vct r,E)\psi(\vct r,\vct w,E)\right]
+       -\sigma_{c,t}(\vct r,E)\sqrt{\q(\vct w)}\,\psi(\vct r,\vct w,E).
+                                                               \tag{13}
+\end{align}
+其中 $\vct r=(x,y,z)$、$\vct w=(u,v)^T$，且 $\q(\vct w)=1+u^2+v^2$。
+灾变源算子沿用式 (6)，在原始字母下为
+\begin{align}
+ (C\psi)(\vct r,\vct w,E)
+ :={}&\int_{\mathcal U}\int_E^{E_{\max}}
+ \sigma_{c,s}\!\left(\vct r,\vct w',E'\!\to\vct w,E\right)
+ \q(\vct w')^{-1}\psi(\vct r,\vct w',E')\,\dd E'\dd\vct w'.
+                                                               \tag{14}
+\end{align}
+这里 $L_E$ 和 $C$ 分别就是式 (15)--(16) 中的 $L_E$、$C$；它们不是新的物理量。
+横向输运项 $-u\partial_y\psi-v\partial_z\psi$ 和角扩散项
+$\rho\sigma_{tr}\q^{3/2}\nabla_{\vct w}\!\cdot[\vct G\nabla_{\vct w}(\sqrt\q \psi)]/2$
+会在后面的 $\mathcal T$、$\mathcal A$ 子步处理，不应重复放进 $L_E$。
+
+\paragraph{式 (15) 中 $\psi_p$ 的含义。}
+$\psi_p(x,y,z,u,v,E)$ 是连续方程中的主粒子分布函数；把能量 $E$ 分成 $G$ 个能量组，
+并在每个能量组使用两个 $P^1$-DG 系数后，$\psi_p$ 被表示为一组离散未知量
+\begin{equation*}
+ \psi_p=\left\{
+ \begin{pmatrix}\psi_{p,0}^1\\\psi_{p,0}^2\end{pmatrix},
+ \begin{pmatrix}\psi_{p,1}^1\\\psi_{p,1}^2\end{pmatrix},
+ \ldots,
+ \begin{pmatrix}\psi_{p,G-1}^1\\\psi_{p,G-1}^2\end{pmatrix}
+ \right\}.
+\end{equation*}
+这里默认固定一个 $(y,z,u,v)$；所有位置和方向上的这些集合合起来，才是 GPU 中的完整
+主粒子数组。下标 $p$ 是 primary（主粒子）的缩写，不是空间网格编号；二次散射粒子
+用 $\psi_s$ 表示，其中 $s$ 是 secondary 的缩写。
+
+式 (15) 中的上标 $-$ 和 $+$ 表示这一个能量半步的前后状态：
+\begin{equation*}
+ \psi_p^-\approx \psi_p(x_n),\qquad
+ \psi_p^+\approx \psi_p(x_n+h).
+\end{equation*}
+它们不是正负号。类似地，$\psi_p^n$ 表示完整深度步 $x_n$ 处的状态；而
+$\psi_{p,g}^1,\psi_{p,g}^2$ 中的 $1,2$ 才是第 $g$ 个能量组内的两个 DG 模态系数。
+
+\paragraph{$\psi$ 与 DG 系数的关系。}
+$\psi$ 是连续分布函数。对第 $g$ 个能量组做 $P^1$-DG 近似后，直接写成
+\begin{equation*}
+ \psi_h(E)\big|_{K_g}
+ =\psi_g^1\phi_g^1(E)+\psi_g^2\phi_g^2(E).
+\end{equation*}
+其中 $\psi_g^1,\psi_g^2$ 是 $\psi$ 在该能量组内的两个离散系数；所有能量组的系数组成
+当前位置和方向上的离散状态：
+\begin{equation*}
+ \psi=\left\{(\psi_g^1,\psi_g^2)^T\right\}_{g=0}^{G-1}.
+\end{equation*}
+主粒子和二次粒子分别使用 $\psi_{p,g}^1,\psi_{p,g}^2$ 与
+$\psi_{s,g}^1,\psi_{s,g}^2$，不再另外引入中间状态符号。
+
+\paragraph{如何由 DG 系数重构 $\psi$。}
+给定固定的 $(x,y,z,u_i,v_j)$，先取第 $g$ 个能量组的两个系数，重构分布。
+这里的重构式直接来自第 4.1 节的 $P^1$-DG 基函数：
+\begin{equation*}
+ \phi_g^1(E)=1,
+ \qquad
+ \phi_g^2(E)=\frac{2(E-E_g)}{\Delta E_g}.
+\end{equation*}
+在一个能量组内只保留一次函数，因此用这两个基函数表示为
+\begin{equation*}
+ \psi_h(E)\big|_{K_g}
+ =\psi_g^1\phi_g^1(E)+\psi_g^2\phi_g^2(E).
+\end{equation*}
+把基函数的具体表达式代入，就得到
+\begin{equation*}
+ \psi_h(E)\big|_{K_g}
+ =\psi_g^1+\psi_g^2\frac{2(E-E_g)}{\Delta E_g}.
+\end{equation*}
+这不是新的物理假设，而是“用一条直线近似每个能量小区间内的分布”。在组中心
+$E=E_g$ 处，$\psi_h(E_g)=\psi_g^1$；在左右端点处，分别有
+\begin{equation*}
+ \psi_g^-=\psi_g^1-\psi_g^2,
+ \qquad
+ \psi_g^+=\psi_g^1+\psi_g^2.
+\end{equation*}
+因此 $\psi_g^1$ 表示能量组的平均水平，而 $\psi_g^2$ 表示组内倾斜程度；对应的实际斜率为
+\begin{equation*}
+ \frac{\partial \psi_h}{\partial E}=\frac{2\psi_g^2}{\Delta E_g}.
+\end{equation*}
+由于 $\int_{K_g}\phi_g^2(E)\,\dd E=0$，$\psi_g^1$ 确实等于该能量组内的平均值。
+
+主粒子和二次粒子分别重构后直接相加：
+\begin{equation*}
+ \psi_h=\psi_{p,h}+\psi_{s,h}.
+\end{equation*}
+这里不会引入任何额外的变量变换或角度权重。
+
+\subsubsection*{为什么式 (15) 成立：从连续方程到 CN 公式}
+
+这一步可以完全按照常微分方程来理解。能量半步中固定
+$(y,z,u,v)$，主粒子的连续方程就是
+\begin{equation*}
+ \frac{\partial \psi_p}{\partial x}=L_E\psi_p.
+\end{equation*}
+设半步从 $x_n$ 推进到 $x_n+h$，并记两端的离散状态为
+\begin{equation*}
+ \psi_p^-\approx \psi_p(x_n),\qquad
+ \psi_p^+\approx \psi_p(x_n+h).
+\end{equation*}
+对连续方程在这段深度上积分，得到一个精确的积分关系：
+\begin{equation*}
+ \psi_p^+-\psi_p^-=
+ \int_{x_n}^{x_n+h}L_E\psi_p(x)\,\dd x.
+\end{equation*}
+右侧的积分通常不能直接算出，于是用区间两端的平均值近似。这就是梯形法，也就是
+Crank--Nicolson 方法：
+\begin{equation*}
+ \int_{x_n}^{x_n+h}L_E\psi_p(x)\,\dd x
+ \approx
+ \frac h2\left(L_E\psi_p^-+L_E\psi_p^+\right).
+\end{equation*}
+代回前一个式子并整理新值 $\psi_p^+$，便得到
+\begin{align*}
+ \psi_p^+-\psi_p^-&=\frac h2L_E\psi_p^-+\frac h2L_E\psi_p^+,\\
+ \left(I-\frac h2L_E\right)\psi_p^+&=
+ \left(I+\frac h2L_E\right)\psi_p^-.
+\end{align*}
+这正是式 (15)。因此式 (15) 不是凭空规定的更新规则，而是对
+$\partial_x\psi_p=L_E\psi_p$ 使用梯形积分后的结果。
+
+这里的 $h=\Delta x/2$ 是\textbf{深度半步长}，不是能量网格宽度 $\Delta E$。离散能量
+后，$L_E$ 会变成只连接相邻能量组的块三对角矩阵；所以式 (15) 是一个需要求解的
+线性方程组，而不是把右端直接代入一次就结束。
+
+主粒子没有 $C$ 项，是因为本文把灾变散射产生的粒子单独记为二次粒子：
+主粒子满足 $\partial_x\psi_p=L_E\psi_p$，而二次粒子满足
+$\partial_x\psi_s=L_E\psi_s+C[\psi_p]$。对后一个方程使用同样的梯形法，并用主粒子在半步
+两端的平均值近似源项，就得到式 (16)：
+\begin{equation*}
+ \left(I-\frac h2L_E\right)\psi_s^+
+ =\left(I+\frac h2L_E\right)\psi_s^-
+ +hC\left(\frac{\psi_p^-+\psi_p^+}{2}\right).
+\end{equation*}
+若 $L_E$ 的系数随深度 $x$ 变化，实际实现通常在半步中点取材料参数，使用
+$L_E^{n+1/2}$；若 $S,T$ 依赖未知量本身而导致非线性，则式 (15) 需要改成非线性
+迭代。本文的线性材料模型下，$L_E$ 对 $\psi$ 是线性的，因此可以直接使用 block
+Thomas 求解。
+
+长度为 $h$ 的能量半步中，
+主粒子满足
+\begin{equation}
+ \left(I-\frac h2L_E\right)\psi_p^+
+ =
+ \left(I+\frac h2L_E\right)\psi_p^- .                           \tag{15}
+\end{equation}
+二次粒子必须使用同一个半步两端的主粒子源：
+\begin{equation}
+ \left(I-\frac h2L_E\right)\psi_s^+
+ =
+ \left(I+\frac h2L_E\right)\psi_s^-
+ +hC\frac{\psi_p^-+\psi_p^+}{2}.                                  \tag{16}
+\end{equation}
+不能把完整 Strang 步末的主粒子 $\psi_p^{n+1}$ 同时用于前后两个能量半步。
+
+一个完整深度步的执行顺序为
+\begin{align}
+&\psi_p^{(0)}=\psi_p^n,\quad \psi_s^{(0)}=\psi_s^n,\qquad
+ \left(I-\frac h2L_E\right)\psi_p^{(1)}
+ =\left(I+\frac h2L_E\right)\psi_p^{(0)},
+                                                               \notag\\
+&Q^{(1)}=C\left(\frac{\psi_p^{(0)}+\psi_p^{(1)}}{2}\right),\qquad
+ \left(I-\frac h2L_E\right)\psi_s^{(1)}
+ =\left(I+\frac h2L_E\right)\psi_s^{(0)}+hQ^{(1)},
+                                                               \tag{17}\\
+&(\psi_p^{(2)},\psi_s^{(2)})=\mathcal T_h(\psi_p^{(1)},\psi_s^{(1)}),
+                                                               \tag{18}\\
+&(\psi_p^{(3)},\psi_s^{(3)})=\mathcal A_{\Delta x}(\psi_p^{(2)},\psi_s^{(2)}),
+                                                               \tag{19}\\
+&(\psi_p^{(4)},\psi_s^{(4)})=\mathcal T_h(\psi_p^{(3)},\psi_s^{(3)}),
+                                                               \tag{20}\\
+&\left(I-\frac h2L_E\right)\psi_p^{n+1}
+ =\left(I+\frac h2L_E\right)\psi_p^{(4)},\quad
+ Q^{(2)}=C\left(\frac{\psi_p^{(4)}+\psi_p^{n+1}}{2}\right),\notag\\
+&\left(I-\frac h2L_E\right)\psi_s^{n+1}
+ =\left(I+\frac h2L_E\right)\psi_s^{(4)}+hQ^{(2)},
+ \qquad h=\frac{\Delta x}{2}.                                \tag{21}
+\end{align}
+其中第一个能量半步直接对应式 (15)--(16)：$\psi_p^{(0)}$ 是 $\psi_p^-$，$\psi_p^{(1)}$ 是
+$\psi_p^+$，而 $Q^{(1)}$ 是该半步的端点中心化灾变源。最后一个能量半步中，$\psi_p^{(4)}$
+是旧端点、$\psi_p^{n+1}$ 是新端点，$Q^{(2)}$ 的写法完全相同。输运和角扩散在粒子种类上是块对角的，故主、次粒子的式 (18)--(20) 可放在两个 CUDA
+stream 中并发执行；式 (17)、(19) 的源依赖用 event 建立同步。
+
+\subsection*{3.3 为什么先算主粒子，再算二次粒子}
+
+可以把灾变散射想成“树状分支”。主粒子沿原来的束流传播；其中一部分在某个深度
+发生灾变碰撞，产生一次散射粒子；一次散射粒子还可能继续碰撞并产生二次散射粒子。
+完整的 Boltzmann 方程会包含这棵树的所有层级。本文默认只保留主粒子和一次散射粒子，
+相当于把树截断在第一层：
+\[
+  \psi\approx \psi_p+\psi_s,\qquad
+  \psi_s\text{ 的源只来自 }\psi_p.
+\]
+这不是数值离散误差，而是一个可调的物理近似。若一次散射已经很少，截断误差可能小于
+网格误差；若材料很厚或灾变截面很大，则应增加 $\psi_2,\psi_3$，并检查结果是否收敛。
+
+式 (16) 的“端点中心源”值得特别说明。一个能量半步开始时主粒子是 $\psi_p^-$，结束时
+变成 $\psi_p^+$；二次粒子在这一半步内看到的源不应只取开始或结束的一个值，而应近似取
+\[
+  C\,\frac{\psi_p^-+\psi_p^+}{2}.
+\]
+这和常微分方程的梯形法是同一个想法：用区间两端的平均斜率，避免把散射全部错误地
+放在半步的某一端。若 $C$ 中有 $\max(\psi^1,0)$ 这样的非线性操作，必须先分别计算
+$C(\psi_p^-)$、$C(\psi_p^+)$，再平均，不能先平均 $\psi_p$ 再取正部。
+
+\section*{4. 能量 $P^1$-DG 离散}
+
+\subsection*{4.1 未知量、迹和质量矩阵}
+
+把能量域分成 $G$ 个组
+\begin{equation}
+ K_g=(E_{g-\frac12},E_{g+\frac12}),\qquad
+ \Delta E_g=E_{g+\frac12}-E_{g-\frac12}.                    \tag{22}
+\end{equation}
+在 $K_g$ 内使用
+\begin{equation}
+ \psi_h(E)|_{K_g}=\psi_g^1\phi_g^1(E)+\psi_g^2\phi_g^2(E),\qquad
+ \phi_g^1=1,\quad
+ \phi_g^2=\frac{2(E-E_g)}{\Delta E_g}.                       \tag{23}
+\end{equation}
+左右端迹为
+\begin{equation}
+ \psi_g^-:=\psi_h(E_{g-\frac12}^+)=\psi_g^1-\psi_g^2,\qquad
+ \psi_g^+:=\psi_h(E_{g+\frac12}^-)=\psi_g^1+\psi_g^2.                   \tag{24}
+\end{equation}
+式 (24) 只是把式 (23) 的一次多项式代入两个端点，并不是额外的物理假设。
+为同时说明第 14 页使用的测试函数数值，令
+$v=\phi_g^2=2(E-E_g)/\Delta E_g$。由于 $E_g$ 是能量组中心，
+\begin{equation*}
+ E_{g-\frac12}=E_g-\frac{\Delta E_g}{2},
+ \qquad
+ E_{g+\frac12}=E_g+\frac{\Delta E_g}{2},
+\end{equation*}
+所以左右端点值及其能量导数逐项为
+\begin{align*}
+ v_g^-:=v(E_{g-\frac12})
+ &=\frac{2(E_g-\Delta E_g/2-E_g)}{\Delta E_g}=-1,\\
+ v_g^+:=v(E_{g+\frac12})
+ &=\frac{2(E_g+\Delta E_g/2-E_g)}{\Delta E_g}=+1,\\
+ \partial_Ev
+ &=\partial_E\!\left[\frac{2(E-E_g)}{\Delta E_g}\right]
+ =\frac{2}{\Delta E_g}.
+\end{align*}
+把前两行代回式 (23)，立即得到
+\begin{equation*}
+ \psi_h(E_{g-\frac12}^+)=\psi_g^1+\psi_g^2v_g^-=\psi_g^1-\psi_g^2,
+ \qquad
+ \psi_h(E_{g+\frac12}^-)=\psi_g^1+\psi_g^2v_g^+=\psi_g^1+\psi_g^2.
+\end{equation*}
+同一重构对能量求导，常数模态的导数为零，因此
+\begin{equation*}
+ \partial_E\psi_h
+ =\psi_g^1\partial_E\phi_g^1+\psi_g^2\partial_E\phi_g^2
+ =0+\psi_g^2\frac{2}{\Delta E_g}
+ =\frac{2\psi_g^2}{\Delta E_g}.
+\end{equation*}
+再说明第 14 页的 $T$ 积分。令 $\delta=\Delta E_g$、
+$\xi=2(E-E_g)/\delta$，则 $\dd E=(\delta/2)\dd\xi$。若 $T$ 在单元内由两个端点线性重构，
+\begin{equation*}
+ T_h(\xi)=\frac{1-\xi}{2}T_{g-\frac12}
+          +\frac{1+\xi}{2}T_{g+\frac12},
+ \qquad
+ \bar T_g:=\frac{T_{g-\frac12}+T_{g+\frac12}}{2},
+\end{equation*}
+那么
+\begin{align*}
+ \int_{K_g}T_h\,\dd E
+ &=\frac{\delta}{2}\int_{-1}^{1}
+ \left(\frac{1-\xi}{2}T_{g-\frac12}
+      +\frac{1+\xi}{2}T_{g+\frac12}\right)\dd\xi\\
+ &=\frac{\delta}{2}\left(T_{g-\frac12}+T_{g+\frac12}\right)
+ =\delta\bar T_g.
+\end{align*}
+因此第 14 页对 $v=\phi_g^2$ 使用的
+$v_g^-=-1$、$v_g^+=1$、$\partial_Ev=2/\delta$（均匀网格上 $\delta=\Delta E_g$）
+都直接来自同一个基函数；上标 $+,-$ 表示从单元内部取得的界面迹，不是正负号。
+质量矩阵为
+\begin{equation}
+ M_g=
+ \begin{pmatrix}
+ \Delta E_g&0\\0&\Delta E_g/3
+ \end{pmatrix}.                                              \tag{25}
+\end{equation}
+这里的质量矩阵不是物理上的“质量”，而是两个 DG 基函数的内积矩阵：
+\begin{equation*}
+ (M_g)_{ab}=\int_{K_g}\phi_g^a(E)\phi_g^b(E)\,\dd E,
+ \qquad a,b\in\{1,2\}.
+\end{equation*}
+令参考坐标
+\begin{equation*}
+ \xi=\frac{2(E-E_g)}{\Delta E_g},
+ \qquad
+ E_{g-\frac12}\leftrightarrow-1,
+ \quad E_{g+\frac12}\leftrightarrow+1,
+ \quad
+ \dd E=\frac{\Delta E_g}{2}\,\dd\xi.
+\end{equation*}
+由于 $\phi_g^1=1$、$\phi_g^2=\xi$，四个内积为
+\begin{align*}
+ \int_{K_g}(\phi_g^1)^2\,\dd E&=\Delta E_g,\\
+ \int_{K_g}\phi_g^1\phi_g^2\,\dd E
+ =\int_{K_g}\phi_g^2\phi_g^1\,\dd E&=0,\\
+ \int_{K_g}(\phi_g^2)^2\,\dd E&=\frac{\Delta E_g}{2}
+ \int_{-1}^{1}\xi^2\,\dd\xi=\frac{\Delta E_g}{3}.
+\end{align*}
+因此非对角元为零是因为常数基函数与关于单元中心奇对称的斜率基函数正交，
+而 $\Delta E_g/3$ 来自斜率基函数平方在该能量组上的积分。质量矩阵把系数向量
+$\psi_g=(\psi_g^1,\psi_g^2)^T$ 与能量方向的弱形式积分联系起来；在本基函数选择下它是对角矩阵，
+所以实现时只需分别缩放两个 DG 模态。
+在半离散能量方程中，这个作用可写成
+\begin{equation*}
+ M_g\frac{\dd \psi_g}{\dd x}=R_g(\psi),
+ \qquad
+ \psi_g=\begin{pmatrix}\psi_g^1\\\psi_g^2\end{pmatrix},
+\end{equation*}
+其中 $R_g(\psi)$ 包含能量通量、能量涨落、SIPG 惩罚项、相邻能量组耦合以及碰撞损失。
+若定义 $L_E=M_g^{-1}R_g$，则 Crank--Nicolson 能量步可以写成
+\begin{equation*}
+ \left(I-\frac h2L_E\right)\psi_g^+
+ =\left(I+\frac h2L_E\right)\psi_g^- ,
+\end{equation*}
+这就是式 (15) 的离散算子形式；等价地，也可以保留质量矩阵写成
+\begin{equation*}
+ \left(M_g-\frac h2R_g\right)\psi_g^+
+ =\left(M_g+\frac h2R_g\right)\psi_g^- .
+\end{equation*}
+由于 $M_g$ 是对角矩阵，实际实现不必显式求逆，只需把
+$1/\Delta E_g$ 和 $3/\Delta E_g$ 分别吸收到两个模态的局部块中，随后再对所有能量组组成的
+块三对角系统使用 block Thomas 求解。注意，式 (52) 中再次写成 $M_g$ 的量是 block Thomas
+前消元乘子 $\mathbb A_g\widetilde B_{g-1}^{-1}$，与本式 (25) 的质量矩阵不是同一个量；
+实现时建议分别命名为 $M_g^{\rm mass}$ 和 $F_g$，避免混淆。
+
+\paragraph{为什么可以写成 $M_g\,\dd \psi_g/\dd x=R_g(\psi)$。}
+固定 $(y,z,u_i,v_j)$ 后，连续方程的能量部分可写成
+\begin{equation*}
+ \partial_x \psi=L_E^{\rm cont}\psi,
+ \qquad
+ L_E^{\rm cont}\psi
+ =c_{ij}\partial_E(S\psi)+\frac{c_{ij}}2\partial_E^2(T\psi)-\ell_{g,ij}\psi,
+\end{equation*}
+其中 $c_{ij}=\rho\sqrt{q_{ij}}$、
+$\ell_{g,ij}=\sigma_{c,t,g}\sqrt{q_{ij}}$。将式 (23) 的展开式代入，
+分别用两个基函数 $\phi_g^a$ 测试，并在 $K_g$ 上积分：
+\begin{equation*}
+ \int_{K_g}\phi_g^a\,\partial_x \psi_h\,\dd E
+ =\int_{K_g}\phi_g^a L_E^{\rm cont}\psi_h\,\dd E,
+ \qquad a=1,2.
+\end{equation*}
+左端由于
+$\psi_h=\sum_{b=1}^2\psi_g^b\phi_g^b$，变为
+\begin{equation*}
+ \int_{K_g}\phi_g^a\partial_x \psi_h\,\dd E
+ =\sum_{b=1}^2\frac{\dd \psi_g^b}{\dd x}
+   \int_{K_g}\phi_g^a\phi_g^b\,\dd E
+ =\left(M_g\frac{\dd \psi_g}{\dd x}\right)_a,
+ \qquad
+ \psi_g=\begin{pmatrix}\psi_g^1\\\psi_g^2\end{pmatrix}.
+\end{equation*}
+将右端的数值通量、分部积分后的扩散项、SIPG 惩罚项、相邻能量组耦合和损失项
+统称为 $R_g(\psi)$，便得到
+\begin{equation*}
+ \boxed{M_g\frac{\dd \psi_g}{\dd x}=R_g(\psi)}.
+\end{equation*}
+例如，对阻止项 $c_{ij}\partial_E(S\psi)$ 用 $\phi_g^1=1$ 测试时，
+$(M_g)_{11}=\Delta E_g$，所以除以质量矩阵后，通量差产生式 (28) 中的
+$1/\Delta E_g$；用 $\phi_g^2$ 测试时，
+$(M_g)_{22}=\Delta E_g/3$，因此产生式 (29) 中的
+$3/\Delta E_g$。损失项则先给出
+$-\ell_{g,ij}M_g\psi_g$，乘以 $M_g^{-1}$ 后成为
+$-\ell_{g,ij}\psi_g$。
+
+定义系数空间中的算子 $L_E=M_g^{-1}R_g$，就有
+\begin{equation*}
+ \frac{\dd \psi_g}{\dd x}=L_E\psi.
+\end{equation*}
+对该方程使用步长 $h$ 的 Crank--Nicolson 离散：
+\begin{equation*}
+ \frac{\psi^+-\psi^-}{h}
+ =\frac12\left(L_E\psi^-+L_E\psi^+\right),
+\end{equation*}
+整理后得到式 (15)：
+\begin{equation*}
+ \left(I-\frac h2L_E\right)\psi^+
+ =\left(I+\frac h2L_E\right)\psi^-.
+\end{equation*}
+
+对固定角点 $(u_i,v_j)$ 定义
+\begin{equation}
+ c_{ij}=\rho\sqrt{\q_{ij}},\qquad
+ \ell_{g,ij}=\sigma_{c,t,g}\sqrt{\q_{ij}}.                   \tag{26}
+\end{equation}
+完整方程与论文小角方程在能量步的主要差别，就是 $\rho$ 被 $c_{ij}$ 替代，
+灾变损失被 $\ell_{g,ij}$ 替代。因此能量矩阵依赖角点，但不依赖同一材料内的 $(y,z)$。
+
+\subsection*{4.2 阻止本领和灾变损失}
+
+$S$ 在每个能量组内作线性插值。因能量特征向低能移动，面通量使用高能侧上风迹：
+\begin{equation}
+ \widehat{S\psi}_{g+\frac12}
+ =
+ S_{g+\frac12}(\psi_{g+1}^1-\psi_{g+1}^2).                        \tag{27}
+\end{equation}
+式 (27) 对应原方程 (11)、(13) 中的确定性能量损失项
+\begin{equation*}
+ \rho\sqrt q\,\partial_E(S\psi)=c_{ij}\partial_E(S\psi),
+ \qquad c_{ij}=\rho\sqrt{q_{ij}}.
+\end{equation*}
+它不是新的物理项，而是该导数项在能量界面上的数值通量定义。对能量组 $K_g$
+积分时，阻止项给出
+\begin{equation*}
+ \int_{K_g}c_{ij}\partial_E(S\psi)\,\dd E
+ =c_{ij}\left[(S\psi)_{g+\frac12}-(S\psi)_{g-\frac12}\right],
+\end{equation*}
+所以每个界面都需要一个数值通量 $\widehat{S\psi}$。
+
+假定能量编号随 $E$ 增大。界面 $E_{g+\frac12}$ 的左侧是低能组 $K_g$，右侧是高能组
+$K_{g+1}$；粒子因阻止本领损失能量，能量流向是从高能侧流向低能侧。因此上风侧是
+$K_{g+1}$，应取该组在左端的迹：
+\begin{equation*}
+ \psi_{g+1}^-=\psi_{g+1}^1-\psi_{g+1}^2.
+\end{equation*}
+于是
+\begin{equation*}
+ \widehat{S\psi}_{g+\frac12}=S_{g+\frac12}\psi_{g+1}^-
+ =S_{g+\frac12}(\psi_{g+1}^1-\psi_{g+1}^2),
+\end{equation*}
+这一步可以逐行写成：式 (24) 对任意能量组编号 $k$ 给出
+\begin{equation*}
+ \psi_k^-=\psi_h(E_{k-\frac12}^{+})=\psi_k^1-\psi_k^2.
+\end{equation*}
+取 $k=g+1$，并注意
+$E_{(g+1)-\frac12}=E_{g+\frac12}$，于是
+\begin{align*}
+ \psi_{g+1}^-
+ &=\psi_h\left(E_{(g+1)-\frac12}^{+}\right)
+   =\psi_h\left(E_{g+\frac12}^{+}\right)\\
+ &=\psi_{g+1}^1-\psi_{g+1}^2.
+\end{align*}
+再将这个结果代入界面通量的定义
+\begin{equation*}
+ \widehat{S\psi}_{g+\frac12}=S_{g+\frac12}\psi_{g+1}^-,
+\end{equation*}
+逐项得到
+\begin{align*}
+ \widehat{S\psi}_{g+\frac12}
+ &=S_{g+\frac12}\left(\psi_{g+1}^1-\psi_{g+1}^2\right).
+\end{align*}
+这里 $\psi_{g+1}^-$ 的上标表示 $K_{g+1}$ 的左端迹；而
+$\psi_h(E_{g+\frac12}^{+})$ 的 $+$ 表示从公共界面的高能侧、即从 $K_{g+1}$ 内部逼近，
+两者描述的是同一个界面值。
+这就是式 (27)。代入用 $\phi_g^1=1$ 测试得到的界面通量差，便产生式 (28) 中
+\begin{equation*}
+ \frac{c_{ij}}{\Delta E_g}
+ \left(\widehat{S\psi}_{g+\frac12}-\widehat{S\psi}_{g-\frac12}\right).
+\end{equation*}
+式 (27) 只处理确定性的能量损失；能量涨落对应的
+$\frac{\rho\sqrt q}{2}\partial_E^2(T\psi)$ 则由后面的 SIPG 离散处理。
+
+以 $\phi_g^1,\phi_g^2$ 测试后，阻止与损失贡献为
+\begin{align}
+ (L_{S,c}\psi)_g^1={}&
+ \frac{c_{ij}S_{g+\frac12}}{\Delta E_g}
+ (\psi_{g+1}^1-\psi_{g+1}^2)
+ -\frac{c_{ij}S_{g-\frac12}}{\Delta E_g}
+ (\psi_g^1-\psi_g^2)
+ -\ell_{g,ij}\psi_g^1,                                         \tag{28}\\
+ (L_{S,c}\psi)_g^2={}&
+ \frac{3c_{ij}S_{g+\frac12}}{\Delta E_g}
+ (\psi_{g+1}^1-\psi_{g+1}^2)
+ +\frac{3c_{ij}S_{g-\frac12}}{\Delta E_g}
+ (\psi_g^1-\psi_g^2)\notag\\
+ &-\frac{3c_{ij}(S_{g+\frac12}+S_{g-\frac12})}{\Delta E_g}\psi_g^1
+ -\frac{c_{ij}(S_{g+\frac12}-S_{g-\frac12})}{\Delta E_g}\psi_g^2
+ -\ell_{g,ij}\psi_g^2.                                         \tag{29}
+\end{align}
+\paragraph{式 (28) 的逐步来源。}
+式 (28) 只对应原方程中的两项：确定性能量损失
+$c_{ij}\partial_E(S\psi)$ 和灾变碰撞损失 $-\ell_{g,ij}\psi$；能量涨落项
+$\frac{c_{ij}}2\partial_E^2(T\psi)$ 不在式 (28) 中，而在式 (30)--(38) 中处理。
+对第 $g$ 个能量组，用常数测试函数 $\phi_g^1=1$，定义未除以质量矩阵的弱残量
+\begin{equation*}
+ R_{S,c,g}^1
+ :=\int_{K_g}\phi_g^1
+ \left[c_{ij}\partial_E(S\psi_h)-\ell_{g,ij}\psi_h\right],\dd E.
+\end{equation*}
+对第一项使用界面数值通量，得到
+\begin{align*}
+ R_{S,c,g}^1
+ &=c_{ij}\left(\widehat{S\psi}_{g+\frac12}
+                 -\widehat{S\psi}_{g-\frac12}\right)
+   -\ell_{g,ij}\int_{K_g}\psi_h(E)\,\dd E.
+\end{align*}
+右界面由式 (27) 给出：
+\begin{equation*}
+ \widehat{S\psi}_{g+\frac12}
+ =S_{g+\frac12}(\psi_{g+1}^1-\psi_{g+1}^2).
+\end{equation*}
+在左界面，组 $K_g$ 是高能侧，因此上风迹是该组的左端迹：
+\begin{equation*}
+ \widehat{S\psi}_{g-\frac12}
+ =S_{g-\frac12}\psi_g^-
+ =S_{g-\frac12}(\psi_g^1-\psi_g^2).
+\end{equation*}
+再由式 (23) 以及 $\int_{K_g}\phi_g^2\,\dd E=0$，有
+\begin{align*}
+ \int_{K_g}\psi_h(E)\,\dd E
+ &=\psi_g^1\int_{K_g}\phi_g^1\,\dd E
+   +\psi_g^2\int_{K_g}\phi_g^2\,\dd E\\
+ &=\Delta E_g\,\psi_g^1.
+\end{align*}
+因此未归一化的第一模态残量为
+\begin{align*}
+ R_{S,c,g}^1
+ ={}&c_{ij}S_{g+\frac12}(\psi_{g+1}^1-\psi_{g+1}^2)
+ -c_{ij}S_{g-\frac12}(\psi_g^1-\psi_g^2)
+ -\ell_{g,ij}\Delta E_g\psi_g^1.
+\end{align*}
+最后要用质量矩阵把弱残量转换为系数方程。由于
+$(M_g)_{11}=\Delta E_g$，有
+\begin{align*}
+ (L_{S,c}\psi)_g^1
+ &=\frac{R_{S,c,g}^1}{\Delta E_g}\\
+ &=\frac{c_{ij}S_{g+\frac12}}{\Delta E_g}(\psi_{g+1}^1-\psi_{g+1}^2)
+  -\frac{c_{ij}S_{g-\frac12}}{\Delta E_g}(\psi_g^1-\psi_g^2)
+  -\ell_{g,ij}\psi_g^1,
+\end{align*}
+这正是式 (28)。其中 $L_{S,c}$ 下标中的 $S,c$ 表示 stopping 与 collision，
+不要与系数 $c_{ij}=\rho\sqrt{q_{ij}}$ 混淆。
+式 (28) 中同时出现 $S_{g+\frac12}$ 和 $S_{g-\frac12}$，是因为一个能量单元有右、左两个
+界面。能量导数积分总是给出“右界面通量减左界面通量”：
+\begin{equation*}
+ \int_{K_g}c_{ij}\partial_E(S\psi)\,\dd E
+ =c_{ij}\left(\widehat{S\psi}_{g+\frac12}
+ -\widehat{S\psi}_{g-\frac12}\right).
+\end{equation*}
+右界面使用高能组 $K_{g+1}$ 的上风迹，左界面使用本组 $K_g$ 的上风迹，
+所以两个界面的阻止本领必须分别取在 $E_{g+\frac12}$ 和 $E_{g-\frac12}$ 上。
+这正是有限体积中“流入减流出”的能量守恒结构；即使 $S$ 为常数，两个界面上的分布
+仍然不同，两个通量也不能提前合并。
+式 (29) 低能面项为正号，因为 $\phi_g^2(E_{g-\frac12})=-1$。
+这是现有实现相对论文排印式所采用的修正；若写成负号，常数 $S$、$T=0$ 时离散算子会出现
+错误的正实部特征值。
+
+\subsection*{4.3 能量涨落的 SIPG 项}
+
+先拆分
+\begin{equation}
+ \frac{c_{ij}}2\partial_E^2(T\psi)
+ =
+ \frac{c_{ij}}2\partial_E(T\partial_E\psi)
+ +\frac{c_{ij}}2\partial_E(T_E\psi).                        \tag{30}
+\end{equation}
+第二项按式 (27) 的漂移通量处理。第一项使用 SIPG。对界面定义
+\begin{equation}
+ \jump \psi=\psi^- -\psi^+,\qquad
+ \avg{T\partial_E\psi}=\frac{(T\partial_E\psi)^-+(T\partial_E\psi)^+}{2},
+ \qquad \alpha=2.                                            \tag{31}
+\end{equation}
+式 (31) 的定义来自 DG 对二阶能量涨落项的界面处理。由于相邻能量组允许不连续，界面
+处有来自左右单元的两个迹 $\psi^-$、$\psi^+$，因此定义
+\begin{equation*}
+ \jump \psi=\psi^- -\psi^+
+\end{equation*}
+来度量该界面的不连续程度；若解在界面连续，则 $\jump \psi=0$。
+扩散通量 $T\partial_E\psi$ 的左右迹也可能不同，故采用对称平均
+\begin{equation*}
+ \avg{T\partial_E\psi}
+ =\frac{(T\partial_E\psi)^-+(T\partial_E\psi)^+}{2}.
+\end{equation*}
+当 $\psi$ 光滑时，两侧通量相同，平均值退化为真实通量；两侧对称取平均还保证了 SIPG
+离散的一致性和对称性。惩罚参数 $\alpha=2$ 不是物理常数，而是乘在跳跃惩罚项上的稳定化
+强度。它应足够大以抑制相邻单元间的非物理跳跃并保证离散扩散算子的稳定性，但过大又会
+增加数值耗散。本文针对 $P^1$-DG 采用 $\alpha=2$，其具体展开体现在式 (32)--(36) 的
+$J_g^\pm$、$Q_{1,g}$ 和 $Q_{2,g}$ 中。
+具体地，SIPG 在界面上加入的跳跃惩罚具有典型形式
+\begin{equation*}
+ \frac{\alpha T_e}{h_e}\,[\![\psi]\!][\![v]\!],
+\end{equation*}
+其中 $h_e$ 是界面附近的能量网格宽度，$v$ 是测试函数，$T_e$ 加权形式用于保持量纲一致。
+用 $v=\psi$ 测试时，该项给出
+\begin{equation*}
+ \frac{\alpha T_e}{h_e}[\![\psi]\!]^2\ge 0,
+\end{equation*}
+因此会抑制相邻能量单元之间过大的非物理跳跃，但不会强制 DG 解在界面处完全连续。
+若惩罚过小，扩散离散可能不稳定；若过大，则会增加数值耗散。本文取 $\alpha=2$ 是针对
+$P^1$-DG 的数值稳定化选择，不是物理常数。在本文的残量符号约定下，它在式 (34) 中产生
+$-2(J_g^+-J_g^-)/\delta$；在式 (35) 中再乘以第二模态的质量矩阵归一化
+$1/(\delta/3)=3/\delta$，因而出现相应的系数 $6$。式 (36) 则把非加权惩罚替换为
+$T$ 加权、量纲一致的版本。
+\newpage
+\paragraph{从原方程项到 $R_g(v)$，再到 $Q_{1,g},Q_{2,g}$。}
+原方程中的能量涨落项是
+$\frac{c_{ij}}2\partial_E^2(T\psi)$。由乘积法则，式 (30) 将它分成
+$\frac{c_{ij}}2\partial_E(T\partial_E\psi)$ 和
+$\frac{c_{ij}}2\partial_E(T_E\psi)$；后者按一阶漂移通量处理，下面只离散
+\begin{equation*}
+ \mathcal D\psi:=\partial_E(T\partial_E\psi).
+\end{equation*}
+因子 $c_{ij}/2$ 暂时留在外面，得到 $Q_{1,g},Q_{2,g}$ 后再在式 (37)--(38) 中乘回。
+
+对每个能量单元 $K_g$ 乘测试函数 $v$ 并分部积分一次：
+\begin{equation*}
+ \int_{K_g}v\,\mathcal D\psi\,\dd E
+ =\left.vT\partial_E\psi\right|_{E_{g-\frac12}}^{E_{g+\frac12}}
+ -\int_{K_g}T\partial_E\psi\,\partial_Ev\,\dd E.
+\end{equation*}
+DG 界面上存在左右两个迹，故用平均通量、对称一致项和惩罚项替代单值边界通量。对所有
+单元求和后的 SIPG 残量为
+\begin{align*}
+ \mathcal R_h(\psi,v)={}&-\sum_g\int_{K_g}T\partial_E\psi\,\partial_Ev\,\dd E
+ +\sum_e\avg{T\partial_E\psi}\jump v\\
+ &+\sum_e\avg{T\partial_Ev}\jump\psi
+ -\sum_e\eta_e\jump\psi\jump v.
+\end{align*}
+前三项保证与原扩散算子一致并保持对称，最后一项抑制界面跳跃。标准 SIPG 取
+$\eta_e=\alpha T_e/h_e$；为先对应现有代码的式 (34)--(35)，以下暂取 $\eta_e=\alpha=2$。
+
+记均匀能量网格宽度为 $\delta=\Delta E$。由 $P^1$ 重构可直接算出左右跳跃
+\begin{equation}
+\begin{aligned}
+ J_g^-&:=\psi_{g-1}^+-\psi_g^-
+ =\psi_{g-1}^1+\psi_{g-1}^2-\psi_g^1+\psi_g^2,\\
+ J_g^+&:=\psi_g^+-\psi_{g+1}^-
+ =\psi_g^1+\psi_g^2-\psi_{g+1}^1+\psi_{g+1}^2,
+\end{aligned}                                                \tag{32}
+\end{equation}
+以及平均扩散通量
+\begin{equation}
+\begin{aligned}
+ G_g^-&:=\avg{T\partial_E\psi}_{g-\frac12}
+ =\frac{T_{g-\frac12}}{\delta}(\psi_{g-1}^2+\psi_g^2),\\
+ G_g^+&:=\avg{T\partial_E\psi}_{g+\frac12}
+ =\frac{T_{g+\frac12}}{\delta}(\psi_g^2+\psi_{g+1}^2),
+ \qquad \bar T_g=\frac{T_{g-\frac12}+T_{g+\frac12}}2.
+\end{aligned}                                                \tag{33}
+\end{equation}
+
+从全局残量 $\mathcal R_h$ 中收集属于单元 $K_g$ 的项，得到质量矩阵归一化前的局部残量
+\begin{align*}
+ R_g(v)={}&G_g^+v_g^+-G_g^-v_g^-
+ -\int_{K_g}T\partial_E\psi_h\,\partial_Ev\,\dd E\\
+ &+\frac12\left(T_{g+\frac12}J_g^+\partial_Ev_g^+
+ +T_{g-\frac12}J_g^-\partial_Ev_g^-\right)
+ -2\left(J_g^+v_g^+-J_g^-v_g^-\right),
+\end{align*}
+其中 $v_g^\pm=v(E_{g\pm\frac12})$。这就是 $R_g$ 的来源，不是另行假设的公式。
+
+分别代入两个测试函数。对 $\phi_g^1$，有
+$v_g^-=v_g^+=1$、$\partial_Ev=0$；对 $\phi_g^2$，有
+$v_g^-=-1$、$v_g^+=1$、$\partial_Ev=2/\delta$。再利用
+$\partial_E\psi_h=2\psi_g^2/\delta$ 和
+$\int_{K_g}T\dd E=\delta\bar T_g$，得到
+\begin{align*}
+ R_g(\phi_g^1)&=(G_g^+-G_g^-)-2(J_g^+-J_g^-),\\
+ R_g(\phi_g^2)&=(G_g^++G_g^-)
+ +\frac{T_{g+\frac12}J_g^++T_{g-\frac12}J_g^-}{\delta}
+ -\frac{4\bar T_g\psi_g^2}{\delta}-2(J_g^++J_g^-).
+\end{align*}
+最后用质量矩阵 $(M_g)_{11}=\delta$、$(M_g)_{22}=\delta/3$ 归一化：
+\begin{equation*}
+ Q_{1,g}=\frac{R_g(\phi_g^1)}{\delta},
+ \qquad Q_{2,g}=\frac{3R_g(\phi_g^2)}{\delta}.
+\end{equation*}
+完全展开即为
+\begin{align}
+ Q_{1,g}={}&
+ \frac{G_g^+-G_g^-}{\Delta E}
+ -\frac{2(J_g^+-J_g^-)}{\Delta E},                          \tag{34}\\
+ Q_{2,g}={}&
+ \frac{3(G_g^++G_g^-)}{\Delta E}
+ +\frac{3[T_{g+\frac12}J_g^++T_{g-\frac12}J_g^-]}
+ {(\Delta E)^2}\notag\\
+ &-\frac{12\bar T_g\psi_g^2}{(\Delta E)^2}
+ -\frac{6(J_g^++J_g^-)}{\Delta E}.                          \tag{35}
+\end{align}
+若使用量纲一致的 $T$ 加权 penalty，则式 (34)--(35) 最后一项分别替换为
+\begin{equation}
+ -\frac{2[T_{g+\frac12}J_g^+-T_{g-\frac12}J_g^-]}{(\Delta E)^2},
+ \qquad
+ -\frac{6[T_{g+\frac12}J_g^++T_{g-\frac12}J_g^-]}{(\Delta E)^2}. \tag{36}
+\end{equation}
+本文推荐式 (36)，并把不加权形式仅保留为复现实验开关。
+
+把 $\partial_E(T_E\psi)$ 与 SIPG 合并后，完整涨落贡献为
+\begin{align}
+ (L_T\psi)_g^1={}&
+ \frac{c_{ij}(T_{g+1}-T_g)}{2(\Delta E)^2}
+ (\psi_{g+1}^1-\psi_{g+1}^2)
+ -\frac{c_{ij}(T_g-T_{g-1})}{2(\Delta E)^2}
+ (\psi_g^1-\psi_g^2)
+ +\frac{c_{ij}}2Q_{1,g},                                    \tag{37}\\
+ (L_T\psi)_g^2={}&
+ \frac{3c_{ij}(T_{g+1}-T_g)}{2(\Delta E)^2}
+ (\psi_{g+1}^1-\psi_{g+1}^2)
+ +\frac{3c_{ij}(T_g-T_{g-1})}{2(\Delta E)^2}
+ (\psi_g^1-\psi_g^2)\notag\\
+ &-\frac{3c_{ij}(T_{g+1}-T_{g-1})}{2(\Delta E)^2}\psi_g^1
+ +\frac{c_{ij}}2Q_{2,g}.                                    \tag{38}
+\end{align}
+能量端点缺少论文明确规定时，默认使用齐次 exterior trace；也可为 $T$ 项单独使用零通量边界。
+两种边界必须分别做能量守恒和网格收敛测试。
+
+\subsection*{4.4 块三对角形式}
+
+令
+\begin{equation}
+ \vct \psi_g=(\psi_g^1,\psi_g^2)^T.
+ \tag{39}
+\end{equation}
+式 (28)--(38) 可统一写成
+\begin{equation}
+ (L_E\vct \psi)_g
+ =A_g\vct \psi_{g-1}+B_g\vct \psi_g+C_g\vct \psi_{g+1},              \tag{40}
+\end{equation}
+下面把三个块写清楚。为简化公式，先考虑均匀能量网格 $\delta=\Delta E$，并定义
+\begin{equation}
+ s_g^-:=\frac{c_{ij}S_{g-\frac12}}{\delta},\qquad
+ s_g^+:=\frac{c_{ij}S_{g+\frac12}}{\delta},\qquad
+ t_g^-:=\frac{c_{ij}(T_g-T_{g-1})}{2\delta^2},\qquad
+ t_g^+:=\frac{c_{ij}(T_{g+1}-T_g)}{2\delta^2}.
+ \tag{41}
+\end{equation}
+其中 $\ell_g=\sigma_{c,t,g}\sqrt{q_{ij}}$。不含 SIPG 的阻止、损失和
+$\partial_E(T_E\psi)$ 漂移部分给出
+\begin{align}
+ A_g^{(0)}&=\vct 0,\notag\\
+ B_g^{(0)}&=
+ \begin{pmatrix}
+ -s_g^- -t_g^- -\ell_g & s_g^-+t_g^-\\
+ -3(s_g^++t_g^+) & -s_g^+-2s_g^- -3t_g^- -\ell_g
+ \end{pmatrix},\notag\\
+ C_g^{(0)}&=
+ \begin{pmatrix}
+ s_g^++t_g^+&-(s_g^++t_g^+)\\
+ 3(s_g^++t_g^+)&-3(s_g^++t_g^+)
+ \end{pmatrix}.                                             \tag{42}
+\end{align}
+
+把 SIPG 残量写成
+\begin{equation}
+ \begin{pmatrix}Q_{1,g}\\Q_{2,g}\end{pmatrix}
+ =P_g^-\vct \psi_{g-1}+P_g^0\vct \psi_g+P_g^+\vct \psi_{g+1}.
+ \tag{43}
+\end{equation}
+记 $T_L=T_{g-\frac12}$、$T_H=T_{g+\frac12}$。对于式 (34)--(35) 的
+代码兼容 penalty，三个矩阵为
+\begin{align}
+P_g^-&=
+\begin{pmatrix}
+ 2/\delta&2/\delta-T_L/\delta^2\\
+ 3T_L/\delta^2-6/\delta&6T_L/\delta^2-6/\delta
+\end{pmatrix},\notag\\
+P_g^0&=
+\begin{pmatrix}
+ -4/\delta&(T_H-T_L)/\delta^2\\
+ 3(T_H-T_L)/\delta^2&-12/\delta
+\end{pmatrix},\notag\\
+P_g^+&=
+\begin{pmatrix}
+ 2/\delta&-2/\delta+T_H/\delta^2\\
+ -3T_H/\delta^2+6/\delta&6T_H/\delta^2-6/\delta
+\end{pmatrix}.                                             \tag{44}
+\end{align}
+若使用式 (36) 的 $T$ 加权 penalty，则应改为
+\begin{align}
+P_{g,T}^-&=\frac1{\delta^2}
+\begin{pmatrix}2T_L&T_L\\-3T_L&0\end{pmatrix},\qquad
+P_{g,T}^0=\frac1{\delta^2}
+\begin{pmatrix}
+-2(T_H+T_L)&T_L-T_H\\
+3(T_L-T_H)&-6(T_H+T_L)
+\end{pmatrix},\notag\\
+P_{g,T}^+&=\frac1{\delta^2}
+\begin{pmatrix}2T_H&-T_H\\3T_H&0\end{pmatrix}.             \tag{45}
+\end{align}
+最终式 (40) 中的矩阵就是
+\begin{equation}
+ \boxed{
+ A_g=A_g^{(0)}+\frac{c_{ij}}2P_g^-,\qquad
+ B_g=B_g^{(0)}+\frac{c_{ij}}2P_g^0,\qquad
+ C_g=C_g^{(0)}+\frac{c_{ij}}2P_g^+ }
+ \tag{46}
+\end{equation}
+使用 $T$ 加权 penalty 时，将 $P_g^{-,0,+}$ 换成 $P_{g,T}^{-,0,+}$。
+$g=0$ 或 $g=G-1$ 处不存在的邻组取齐次 exterior trace，相应的 $A_0$ 或
+$C_{G-1}$ 置零；若选择涨落零通量边界，则必须重新按该边界迹组装端点块。
+
+实现时仍建议用单位基自动抽取这些矩阵：GPU 预处理 kernel 分别令相邻三组的输入为
+$(1,0)^T$、$(0,1)^T$，调用同一个局部算子函数，得到三个矩阵的两列。
+这样可以用式 (42)--(37f) 作人工核对，同时保证 CN、剂量和验证 kernel 使用同一离散算子。
+
+长度为 $h$ 的 CN 能量子步为
+\begin{equation}
+ \left(I-\frac h2L_E\right)\vct \psi^+
+ =
+ \left(I+\frac h2L_E\right)\vct \psi^-+h\vct Q.                \tag{47}
+\end{equation}
+定义
+\begin{align}
+ \mathbb A_g&=-\frac h2A_g,\qquad
+ \mathbb B_g=I-\frac h2B_g,\qquad
+ \mathbb C_g=-\frac h2C_g,                                  \tag{48}\\
+ \vct d_g&=\vct \psi_g^-+\frac h2
+ (A_g\vct \psi_{g-1}^-+B_g\vct \psi_g^-+C_g\vct \psi_{g+1}^-)
+ +h\vct Q_g.                                                \tag{49}
+\end{align}
+于是
+\begin{equation}
+ \mathbb A_g\vct \psi_{g-1}^+
+ +\mathbb B_g\vct \psi_g^+
+ +\mathbb C_g\vct \psi_{g+1}^+
+ =\vct d_g.                                                  \tag{50}
+\end{equation}
+式 (50) 是能量半步的最终线性系统，不是新的物理方程。它由式 (47) 直接展开得到：
+\begin{align*}
+ \vct \psi_g^+
+ -\frac h2\left(A_g\vct \psi_{g-1}^++B_g\vct \psi_g^++C_g\vct \psi_{g+1}^+\right)
+ ={}&\vct \psi_g^-\\
+ &+\frac h2\left(A_g\vct \psi_{g-1}^-+B_g\vct \psi_g^-+C_g\vct \psi_{g+1}^-\right)
+ +h\vct Q_g.
+\end{align*}
+因此式 (48)--(49) 中的定义正好把左端未知量和右端已知量分别收集起来。
+
+式 (50) 中的物理内容来自原方程的能量项：
+\begin{itemize}
+\item $\rho\sqrt q\,\partial_E(S\psi)$ 产生阻止本领的能量通量；
+\item $\frac{\rho\sqrt q}{2}\partial_E^2(T\psi)$ 产生能量涨落的 SIPG 耦合；
+\item $-\sigma_{c,t}\sqrt q,\psi$ 产生灾变碰撞损失；
+\item 二次粒子的灾变散射源 $\mathcal C[\psi_p]$ 离散后进入右端 $\vct Q_g$。
+\end{itemize}
+而 $P^1$-DG 基函数、上风迹、跳跃/平均通量、质量矩阵和 SIPG 惩罚是数值离散规则，
+Crank--Nicolson 的 $h/2$ 系数是深度离散规则，block Thomas 则只是求解式 (50) 的线性代数算法。
+特别要注意，式 (50) 中的 $\mathbb A_g$、$\mathbb B_g$、$\mathbb C_g$ 是 $2\times2$ 矩阵块：
+它们分别耦合能量组 $g-1$、$g$、$g+1$，并不是 Strang 分裂中的角扩散算子 $A_{\Delta x}$，
+也不是灾变散射算子 $\mathcal C$。因此，式 (50) 的块三对角结构来自能量方向的邻组通量耦合，
+而不是来自额外的物理过程。
+
+\subsection*{4.5 GPU 上的 block Thomas}
+
+由于涨落项同时耦合 $g-1$ 和 $g+1$，不能使用无涨落时的单向高能递推。
+对式 (50) 使用 $2\times2$ block Thomas。前消元定义
+\begin{align}
+ \widetilde B_0&=\mathbb B_0,\qquad
+ \widetilde d_0=\vct d_0,                                   \tag{51}\\
+ M_g&=\mathbb A_g\widetilde B_{g-1}^{-1},                    \tag{52}\\
+ \widetilde B_g&=\mathbb B_g-M_g\mathbb C_{g-1},\qquad
+ \widetilde d_g=\vct d_g-M_g\widetilde d_{g-1}.              \tag{53}
+\end{align}
+存储
+\begin{equation}
+ H_g=\widetilde B_g^{-1},\qquad
+ R_g=H_g\mathbb C_g.                                        \tag{54}
+\end{equation}
+右端前扫可写为
+\begin{equation}
+ \vct y_0=H_0\vct d_0,\qquad
+ \vct y_g=H_g(\vct d_g-\mathbb A_g\vct y_{g-1}),             \tag{55}
+\end{equation}
+回代为
+\begin{equation}
+ \vct \psi_{G-1}^+=\vct y_{G-1},\qquad
+ \vct \psi_g^+=\vct y_g-R_g\vct \psi_{g+1}^+,\quad
+ g=G-2,\ldots,0.                                             \tag{56}
+\end{equation}
+
+GPU 映射为“一个 thread 对应一个 $(y,z,u,v)$ lane，线程内顺序扫描所有能群”。
+数组使用
+\begin{equation}
+ \texttt{state[g][lane][mode]},\qquad
+ \texttt{lane}=((zN_y+y)N_v+v)N_u+u,                        \tag{57}
+\end{equation}
+因此同一 $g$ 上相邻线程访问连续地址。虽然每个 thread 内的 $g$ 扫描是串行的，
+不同 lane 数量通常为 $N_yN_zN_uN_v\gg10^5$，足以提供 GPU 并行度。
+
+完整方程的能量因子依赖 $\q_{ij}$。对均匀材料，$H_g,R_g$ 只依赖
+\begin{equation}
+ (\text{material},u_i,v_j,h,\Delta E),
+ \tag{58}
+\end{equation}
+可在所有 $(y,z)$ 和所有深度步之间缓存。异质材料仅需按离散材料类型建立多套因子。
+若 block Thomas 成为瓶颈，可改用 block PCR 或 SPIKE 在能量方向增加并行度，但不能删除
+$g-1$ 耦合。
+
+\subsection*{4.6 不熟悉 DG 时如何理解这一步}
+
+先把每个能量组想成一个小盒子。若每个盒子只存一个平均值，能量分布在盒子内部会被
+强行抹平；$P^1$-DG 多存一个斜率系数，因此每个盒子有两个未知量 $(\psi_g^1,\psi_g^2)$。
+式 (24) 表明，盒子左、右端的重构值分别是 $\psi_g^1-\psi_g^2$ 和 $\psi_g^1+\psi_g^2$。
+这两个端点值正是能量通量计算所需要的量。
+
+质量矩阵 $M_g$ 只是“把基函数系数转换成区间积分”的矩阵。出现 $\Delta E_g/3$，
+不是人为调参，而是因为斜率基函数的平方在区间上的积分小于常数基函数。实际程序中
+不必手工求逆 $M_g$；可把它的两个对角元素直接吸收到局部矩阵中。
+
+为什么最终是块三对角？能量通量只会访问当前组和相邻组：高能面需要 $g+1$ 的值，
+低能面需要 $g-1$ 的值，SIPG 的二阶项同样只连接邻组。因此每个能群是一个 $2\times2$
+小块，整条能量轴就是“块三对角”线性系统。block Thomas 的前消元/回代和普通
+三对角追赶法完全同理，只是标量乘法换成 $2\times2$ 矩阵乘法。
+
+一个很有用的自检是令 $T=0$、$S$ 为常数，并输入一个只在高能组非零的状态。正确的
+结果应当只向低能组移动，不应出现高能方向的增长；若出现这种现象，优先检查式 (29)
+低能面符号、上风方向和端点边界条件，而不是先怀疑 GPU 精度。
+
+\section*{5. 灾变散射源的 GPU 离散}
+
+\subsection*{5.1 离散核}
+
+令 $m=(i,j)$ 表示输出角点，$m'$ 表示输入角点。把微分截面写成可分离或近似可分离形式
+\begin{equation}
+ \sigma_{c,s}
+ \simeq \sigma_{c,t,g'}K^E_{g,g'}K^\Omega_{g',m',m}.         \tag{59}
+\end{equation}
+$K^\Omega$ 中必须吸收题图的输入角权
+\begin{equation}
+ K^\Omega_{g',m',m}
+ \leftarrow
+ K^\Omega_{g',m',m}\q_{m'}^{-1}\omega^u_{i'}\omega^v_{j'}.  \tag{60}
+\end{equation}
+对常数 DG 模态，现有实现形式为
+\begin{align}
+ Q^1_{g,m}(\text{cell})=
+ \Delta E\sum_{g'}\sum_{m'}
+ \bigg[
+ &K^{E,1}_{g,g'}K^\Omega_{g',m',m}
+ \max(\psi^1_{p,g',m'},0)\notag\\
+ &+\frac13K^{E,2}_{g,g'}K^\Omega_{g',m',m}
+ \psi^2_{p,g',m'}
+ \bigg].                                                     \tag{61}
+\end{align}
+因 $\int_{K_{g'}}(\phi^2)^2\dd E=\Delta E/3$，式 (61) 的 $1/3$ 来自
+DG 质量矩。严格按论文 Remark 1 时只把源加入 $Q^1$，令
+\begin{equation}
+ Q^2_{g,m}=0.                                                \tag{62}
+\end{equation}
+若截面在目标能量组内变化明显，则应以 Gauss 点计算源再求出 $Q^1,Q^2$，不能强制式 (62)。
+
+\subsection*{5.2 端点中心源}
+
+对每个能量半步分别计算
+\begin{equation}
+ \vct Q^{\,\mathrm{mid}}
+ =
+ \frac12\left[C\vct \psi_p^-+C\vct \psi_p^+\right].                \tag{63}
+\end{equation}
+式 (63) 中的 $C$ 是原方程 (6)、(14) 的灾变散射源算子：
+\begin{equation*}
+ (C\psi_p)(\vct r,\vct w,E)
+ =\int_{\mathcal U}\int_E^{E_{\max}}
+ \sigma_{c,s}(\vct r,\vct w',E'\to\vct w,E)
+ q(\vct w')^{-1}\psi_p(\vct r,\vct w',E')\,\dd E'\dd\vct w'.
+\end{equation*}
+它把输入状态 $(g',m')$ 的主粒子转移到输出状态 $(g,m)$，离散后由式 (59)--(61) 的
+能量核 $K^E_{g,g'}$ 和角度核 $K^\Omega_{g',m',m}$ 实现，并输出二次粒子源系数。
+因此 $C\vct \psi_p^-$ 和 $C\vct \psi_p^+$ 分别表示能量半步起点、终点的主粒子所产生的源。
+式 (63) 对两端源取平均，是梯形/Crank--Nicolson 的端点中心化处理：
+\begin{equation*}
+ \vct Q^{\,\mathrm{mid}}
+ =\frac12\left[C(\vct \psi_p^-)+C(\vct \psi_p^+)\right].
+\end{equation*}
+若 $C$ 线性，它等于 $C((\vct \psi_p^-+\vct \psi_p^+)/2)$；若 $C$ 含有
+$\max(\psi^1,0)$ 等非线性操作，则必须先分别计算两个端点的 $C$，再取平均。
+这里的 $C$ 不是式 (50) 中的右邻能量块 $\mathbb C_g$，也不是
+$-\sigma_{c,t}\sqrt q \psi$ 的当前状态碰撞损失；它是加入二次粒子方程右端的物理源项。
+
+\subsection*{5.3 CUDA kernel 组织}
+
+能量转移只从高能到低能，$K^E$ 以输出能量 tile 的 CSR/块稀疏格式保存。
+推荐 kernel 网格
+\begin{equation}
+ \texttt{grid.x}=\text{lane blocks},\qquad
+ \texttt{grid.y}=\left\lceil\frac{G}{G_{\rm tile}}\right\rceil,
+ \qquad G_{\rm tile}=32\text{ 或 }64.                        \tag{64}
+\end{equation}
+每个 block 固定一个 lane tile 和一个输出能量 tile：
+
+\begin{enumerate}
+\item 从全局内存读取输入 $g'$ 的角向量；
+\item 用稀疏 $K^\Omega$ 做角散射累加；
+\item 在寄存器中同时累加 $G_{\rm tile}$ 个输出能量；
+\item 融合 $K^{E,1}$、$K^{E,2}$、$1/3$ 和 $\Delta E$；
+\item 写出连续的 \texttt{source[g][lane]}。
+\end{enumerate}
+
+若 $K^\Omega$ 稠密而 $N_uN_v$ 较小，可用 shared-memory tile；若核高度前向集中，
+使用 CSR 可显著减少乘法。归一化检查为
+\begin{equation}
+ \sum_{g\le g'}K^E_{g,g'}=1,\qquad
+ \sum_mK^\Omega_{g',m',m}=1.                                \tag{65}
+\end{equation}
+\subsection*{5.4 本节的完整计算链}
+第 5 节离散的是原方程中的灾变散射源 $\mathcal C[\psi]$，即输入状态
+$(g',m')$ 的粒子经过一次碰撞后跳转到输出状态 $(g,m)$。它不同于
+$-\sigma_{c,t}\sqrt q \psi$ 表示的当前状态损失，也不同于连续能量损失和角度扩散。
+在能量编号随 $E$ 增大时，灾变散射的能量转移满足 $g\le g'$，因此输出组只从高能输入组接收源。
+
+式 (59) 将原始的微分截面近似分解为
+\begin{equation*}
+ \text{碰撞率}\times\text{能量转移核}\times\text{角度转移核},
+ \qquad
+ \sigma_{c,s}\simeq\sigma_{c,t,g'}K^E_{g,g'}K^\Omega_{g',m',m}.
+\end{equation*}
+式 (60) 把原方程输入角点的因子 $q_{m'}^{-1}$ 和求积权
+$\omega^u_{i'}\omega^v_{j'}$ 并入 $K^\Omega$，使后续 GPU kernel 只需进行离散乘加。
+对输入分布的 $P^1$-DG 系数做弱形式离散后，式 (61) 计算输出常数模态源 $Q^1_{g,m}$；其中
+$1/3$ 来自
+\begin{equation*}
+ \int_{K_{g'}}(\phi^2)^2\,\dd E=\frac{\Delta E}{3}.
+\end{equation*}
+若采用论文 Remark 1 的近似，则只保留常数模态并令 $Q^2_{g,m}=0$；若源在一个目标能量组
+内变化明显，则必须在 Gauss 点计算后同时求出 $Q^1,Q^2$，不能强制这一近似。
+
+在一个能量半步中，主粒子在两端的状态分别为 $\psi_p^-$ 和 $\psi_p^+$。为使源项与 CN/梯形
+离散保持同阶精度，式 (63) 使用端点中心源
+\begin{equation*}
+ \vct Q^{\mathrm{mid}}=\frac12\left[C\vct \psi_p^-+C\vct \psi_p^+\right].
+\end{equation*}
+若 $C$ 线性，可以先平均再作用；若含 $\max(\psi^1,0)$ 等非线性，则必须先分别计算两个端点
+的源，再取平均。
+
+CUDA 实现中，一个 block 固定一个 lane tile 和一个输出能量 tile。线程从全局内存读取输入
+能量组的角向量，用稀疏或共享内存中的 $K^\Omega$ 做角度累加，同时累加多个输出能量组，
+再融合 $K^{E,1}$、$K^{E,2}$、质量矩阵因子 $1/3$ 和 $\Delta E$，最后连续写出
+\texttt{source[g][lane]}。式 (65) 的两个归一化条件分别检查能量转移概率和角度转移概率，
+可用于发现源项整体放大、衰减或权重遗漏。
+
+\section*{6. 横向输运：显式 MUSCL--Heun}
+
+本节的 MUSCL--Heun 是式 (3) 中横向输运半步 $T_h$ 的具体算法。MUSCL
+（Monotonic Upstream-centered Scheme for Conservation Laws）负责在 $y,z$ 网格上做带限制器
+的分片线性重构：光滑区域保留二阶斜率，陡峭梯度处限制斜率以避免过冲和负粒子数；随后根据
+速度方向使用上风界面通量。Heun 是深度变量 $x$ 上的二阶显式 predictor--corrector，负责把
+空间通量推进一个长度 $h=\Delta x/2$ 的输运半步。两者结合后不需要解全局线性系统，只需两个
+规则 stencil kernel，并受显式 CFL 条件约束。
+
+固定 $(g,\ell,u_i,v_j)$ 时，$u_i,v_j$ 是横向平流速度，$\psi$ 可以是主粒子或二次粒子的任一
+DG 模态。MUSCL 先用相邻网格值估计斜率并通过限制器得到左右界面状态；若 $u_i>0$，通量取
+左侧重构值，若 $u_i<0$，通量取右侧重构值。$z$ 方向完全相同。将两个方向的通量作
+“流出减流入”得到 $L_{\rm tr}$，再由 Heun 的预测值和修正值完成深度推进。若半步违反 CFL，
+只把该输运半步拆成更小的子循环，不改变外层 Strang 步的物理长度。
+
+这里的显式 CFL 是 Courant--Friedrichs--Lewy 稳定性条件。输运半步长度为
+$h=\Delta x/2$ 时，粒子在该半步内的横向位移约为 $h|u_i|$ 和 $h|v_j|$；显式算法必须保证
+数值解的依赖域覆盖物理输运的依赖域，因此要求
+\begin{equation*}
+ h\left(\frac{|u_i|}{\Delta y}+\frac{|v_j|}{\Delta z}\right)
+ \le C_{\rm CFL},
+ \qquad C_{\rm CFL}\lesssim1.
+\end{equation*}
+它不是物理常数，而是显式 MUSCL--Heun 的数值稳定性限制；违反它可能造成振荡、负值或发散。
+若最大角速度使该条件不满足，则取
+\begin{equation*}
+ N_{\rm sub}=\left\lceil
+ \frac{h(|u|_{\max}/\Delta y+|v|_{\max}/\Delta z)}{C_{\rm CFL}}
+ \right\rceil,
+ \qquad h_{\rm sub}=\frac{h}{N_{\rm sub}},
+\end{equation*}
+在同一个输运半步内做 $N_{\rm sub}$ 次更新。子循环只缩小显式 kernel 的内部步长，不改变外层
+Strang 步的总深度长度；能量和角扩散的隐式 CN 步不受这个显式输运 CFL 条件直接限制。
+这里的 $N_{\rm sub}$ 次更新是连续的小步输运，而不是重复使用完整步长 $h$。具体地，令
+\begin{equation*}
+ \psi^{(0)}=\psi_{\rm in},
+ \qquad
+ h_{\rm sub}=\frac{h}{N_{\rm sub}},
+ \qquad
+ \psi^{(k+1)}=\mathcal T_{h_{\rm sub}}\left(\psi^{(k)}\right),
+ \quad k=0,\ldots,N_{\rm sub}-1,
+\end{equation*}
+其中每一个 $\mathcal T_{h_{\rm sub}}$ 都重新执行 MUSCL 重构、上风通量和 Heun
+predictor--corrector。最终
+\begin{equation*}
+ \psi_{\rm out}=\psi^{(N_{\rm sub})},
+ \qquad
+ N_{\rm sub}h_{\rm sub}=h,
+\end{equation*}
+才是这一个横向输运半步的输出；例如 $N_{\rm sub}=3$ 时执行的是
+$\mathcal T_{h/3}\mathcal T_{h/3}\mathcal T_{h/3}$，而不是三次完整的 $\mathcal T_h$。
+
+固定 $(g,\ell,u_i,v_j)$，输运子步为
+\begin{equation}
+ \partial_x\psi+u_i\partial_y\psi+v_j\partial_z\psi=0.      \tag{66}
+\end{equation}
+式 (66) 是固定 $(g,\ell,u_i,v_j)$ 后的二维横向平流方程。这里 $x$ 是推进变量，
+$u_i,v_j$ 是固定的横向速度，特征线满足
+\begin{equation*}
+ \frac{\dd y}{\dd x}=u_i,\qquad \frac{\dd z}{\dd x}=v_j,
+\end{equation*}
+所以粒子在深度推进中被搬运到横向位置；式 (66) 是物理输运方程，MUSCL--Heun
+只是对它的数值离散。
+对 $y$ 方向定义论文限制器
+\begin{align}
+ \theta^y_{p,r}
+ &=\frac{\psi_{p,r}-\psi_{p-1,r}}{\psi_{p+1,r}-\psi_{p,r}},              \tag{67}\\
+ \eta(\theta)
+ &=\max\{0,\min(2\theta,1),\min(\theta,2)\},                 \tag{68}\\
+ \delta^y_{p,r}
+ &=\eta(\theta^y_{p,r})(\psi_{p+1,r}-\psi_{p,r}).                  \tag{69}
+\end{align}
+式 (67) 比较当前网格点左右两侧的差分斜率：
+\begin{equation*}
+ \Delta_y^-\psi=\psi_{p,r}-\psi_{p-1,r},\qquad
+ \Delta_y^+\psi=\psi_{p+1,r}-\psi_{p,r},\qquad
+ \theta^y_{p,r}=\frac{\Delta_y^-\psi}{\Delta_y^+\psi}.
+\end{equation*}
+在局部光滑的线性区域，两个差分斜率近似相等，$\theta^y\approx1$，限制器会保留二阶
+重构；在局部极值处，左右斜率符号相反，$\theta^y<0$，式 (68) 将斜率压低到零或较小值，
+以避免 MUSCL 重构产生过冲和负值。因此式 (67) 不是新的物理项，而是式 (68)--(69) 的
+局部光滑性检测；$p$、$r$ 分别是 $y$、$z$ 网格索引，$z$ 方向按完全相同的方式处理。
+$z$ 方向完全类似。界面重构为
+\begin{equation}
+ \psi^L_{p+\frac12,r}=\psi_{p,r}+\frac12\delta^y_{p,r},\qquad
+ \psi^R_{p+\frac12,r}=\psi_{p+1,r}-\frac12\delta^y_{p+1,r}.        \tag{70}
+\end{equation}
+式 (70) 是把相邻两个单元内的线性重构分别外推到公共界面。对左单元 $p$，
+在单元中心 $y_p$ 附近写成
+\begin{equation*}
+ \psi(y)\approx \psi_{p,r}+\frac{\delta^y_{p,r}}{\Delta y}(y-y_p).
+\end{equation*}
+由于 $y_{p+\frac12}-y_p=\Delta y/2$，代入得到
+\begin{equation*}
+ \psi^L_{p+\frac12,r}
+ =\psi_{p,r}+\frac{\delta^y_{p,r}}{\Delta y}\frac{\Delta y}{2}
+ =\psi_{p,r}+\frac12\delta^y_{p,r}.
+\end{equation*}
+对右单元 $p+1$，同一个界面位于其中心左侧半个网格宽度，
+$y_{p+\frac12}-y_{p+1}=-\Delta y/2$，所以
+\begin{equation*}
+ \psi^R_{p+\frac12,r}
+ =\psi_{p+1,r}+\frac{\delta^y_{p+1,r}}{\Delta y}\left(-\frac{\Delta y}{2}\right)
+ =\psi_{p+1,r}-\frac12\delta^y_{p+1,r}.
+\end{equation*}
+因此 $\psi^L$、$\psi^R$ 是同一界面由左右单元分别给出的候选值，不是额外的物理变量；式 (71)
+根据 $u_i$ 的符号选择它们：$u_i>0$ 时取左侧值，$u_i<0$ 时取右侧值。在光滑线性区域，
+限制斜率满足 $\delta^y_{p,r}\approx \psi_{p+1,r}-\psi_{p,r}$，两侧重构值近似相等；陡峭梯度处
+限制器减小 $\delta^y$，以避免界面过冲。
+上风通量为
+\begin{equation}
+ F^y_{p+\frac12,r}
+ =u_i^+\psi^L_{p+\frac12,r}-u_i^-\psi^R_{p+\frac12,r},             \tag{71}
+\end{equation}
+式 (71) 来自守恒形式的横向物理通量。由于 $u_i$ 在固定角点上是常数，式 (66) 的
+$y$ 方向部分可写为
+\begin{equation*}
+ \partial_x\psi+\partial_y(u_i\psi)=0,
+ \qquad F_y=u_i\psi.
+\end{equation*}
+界面处有式 (70) 给出的左右候选值，因此按特征方向使用上风值：
+\begin{align*}
+ u_i>0&:\quad F^y_{p+\frac12,r}=u_i\psi^L_{p+\frac12,r},
+ \qquad\text{信息从左侧流向右侧},\\
+ u_i<0&:\quad F^y_{p+\frac12,r}=u_i\psi^R_{p+\frac12,r},
+ \qquad\text{信息从右侧流向左侧}.
+\end{align*}
+定义
+\begin{equation*}
+ u_i^+=\max(u_i,0),\qquad u_i^- =\max(-u_i,0),
+\end{equation*}
+则 $u_i=u_i^+-u_i^-$，上面的两个分支可以合并为
+\begin{equation*}
+ F^y_{p+\frac12,r}
+ =u_i^+\psi^L_{p+\frac12,r}-u_i^-\psi^R_{p+\frac12,r}.
+\end{equation*}
+因此式 (71) 不是额外的物理项，而是物理通量 $u_i\psi$ 的 MUSCL 上风数值通量；
+$u_i=0$ 时通量自动为零，随后由式 (72) 计算相邻界面通量的差。
+其中 $u^+=\max(u,0)$、$u^-=\max(-u,0)$。离散散度为
+\begin{equation}
+ L_{\rm tr}(\psi_{p,r})
+ =
+ \frac{F^y_{p+\frac12,r}-F^y_{p-\frac12,r}}{\Delta y}
+ +\frac{F^z_{p,r+\frac12}-F^z_{p,r-\frac12}}{\Delta z}.     \tag{72}
+\end{equation}
+式 (72) 来自对式 (66) 在网格单元
+$C_{p,r}=[y_{p-\frac12},y_{p+\frac12}]\times[z_{r-\frac12},z_{r+\frac12}]$
+上做有限体积积分。固定 $(u_i,v_j)$ 时，守恒形式为
+\begin{equation*}
+ \partial_x\psi+\partial_yF^y+\partial_zF^z=0,
+ \qquad F^y=u_i\psi,\quad F^z=v_j\psi.
+\end{equation*}
+对单元积分并使用散度定理：
+\begin{align*}
+ \Delta y\Delta z\,\partial_x\bar \psi_{p,r}
+ &+\Delta z\left(F^y_{p+\frac12,r}-F^y_{p-\frac12,r}\right)\\
+ &+\Delta y\left(F^z_{p,r+\frac12}-F^z_{p,r-\frac12}\right)=0.
+\end{align*}
+除以单元面积 $\Delta y\Delta z$，并将单元平均值记作 $\psi_{p,r}$，得到
+\begin{equation*}
+ \partial_x\psi_{p,r}
+ =-\left[
+ \frac{F^y_{p+\frac12,r}-F^y_{p-\frac12,r}}{\Delta y}
+ +\frac{F^z_{p,r+\frac12}-F^z_{p,r-\frac12}}{\Delta z}
+ \right]
+ =-L_{\rm tr}(\psi_{p,r}).
+\end{equation*}
+因此右、上界面通量取正号，左、下界面通量取负号，正好表示“流出减流入”；
+式 (71) 提供每个界面的上风数值通量，式 (72) 再把四个界面通量组合成当前网格单元的
+输运散度。
+
+长度为 $h=\Delta x/2$ 的输运半步使用 Heun：
+\begin{align}
+ \psi^*&=\psi^n-hL_{\rm tr}(\psi^n),                                 \tag{73}\\
+ \psi^{n+1}&=\psi^n-\frac h2
+ \left[L_{\rm tr}(\psi^n)+L_{\rm tr}(\psi^*)\right].              \tag{74}
+\end{align}
+式 (73)--(74) 是对
+$\partial_x\psi=-L_{\rm tr}(\psi)$ 使用的二阶显式 Heun（显式梯形）方法。先把右端记为
+$F(\psi)=-L_{\rm tr}(\psi)$，则标准 Heun 形式为
+\begin{align*}
+ \psi^*&=\psi^n+hF(\psi^n),\\
+ \psi^{n+1}&=\psi^n+\frac h2\left[F(\psi^n)+F(\psi^*)\right],
+\end{align*}
+代回 $F=-L_{\rm tr}$ 就得到式 (73)、(64)。因此 $\psi^*$ 是用旧状态做一次显式 Euler
+预测得到的临时状态，不是最终输出；修正步重新计算预测状态的 MUSCL 界面通量，
+再把起点和预测终点的输运斜率取平均。
+
+从积分角度看，精确更新为
+\begin{equation*}
+ \psi^{n+1}=\psi^n-\int_{x_n}^{x_n+h}L_{\rm tr}(\psi(x))\,\dd x,
+\end{equation*}
+而式 (74) 用梯形公式近似这个积分。预测值满足
+$\psi^*=\psi^n+O(h)$，所以该方法的局部误差为 $O(h^3)$、整体误差为 $O(h^2)$；
+只使用式 (73) 的 Euler 更新则通常只有一阶精度。GPU 上因此需要两次 stencil 通量计算：
+第一次产生 $\psi^*$，第二次用 $\psi^*$ 重新计算 $L_{\rm tr}(\psi^*)$ 并写出 $\psi^{n+1}$。
+该方法仍是显式方法，必须满足式 (75) 的 CFL 条件；若不满足，应把同一个输运半步拆成
+多个更小的 Heun 子步，而不是增大每个子步的长度。
+这需要两个 stencil kernel，但没有全局线性求解。稳定性条件为
+\begin{equation}
+ h\left(\frac{|u_i|}{\Delta y}+\frac{|v_j|}{\Delta z}\right)
+ \le C_{\rm CFL},\qquad C_{\rm CFL}\lesssim1.                \tag{75}
+\end{equation}
+由于 $h=\Delta x/2$，实际检查应使用半步长度。若式 (75) 不满足，可只对子步
+做 $N_{\rm sub}$ 次子循环：
+\begin{equation}
+ N_{\rm sub}
+ =
+ \left\lceil
+ \frac{h(|u|_{\max}/\Delta y+|v|_{\max}/\Delta z)}
+ {C_{\rm CFL}}
+ \right\rceil.                                               \tag{76}
+\end{equation}
+
+\subsection*{6.1 CFL 条件的直观意义}
+
+CFL 条件可以用“一个子步内不能跨过太多网格”来理解。以 $y$ 方向为例，速度为 $u$
+的粒子在深度 $h$ 内横向移动的距离约为 $h|u|$；若这个距离大于一个网格宽度
+$\Delta y$，单个网格就无法可靠地知道粒子从哪里来。二维情况下两个方向的移动量相加，
+得到式 (75)。$C_{\rm CFL}\lesssim1$ 是经验上保守的取值，并非物理常数。
+
+这也解释了为什么增大角度范围会让输运更难：$|u|$ 或 $|v|$ 的最大值变大，同一个
+$\Delta x$ 需要更多 substep。子循环只改变输运 kernel 的内部调用次数，不改变外层
+Strang 步的物理长度；每个子循环都必须用 $h/N_{\rm sub}$，最后再合成整个半步。
+
+MUSCL 的限制器还有一个实际作用：在粒子分布有陡峭边缘时，未经限制的二阶斜率会产生
+过冲和负值。限制器宁可在局部退回一阶，也要避免制造负粒子数。若负值仍大面积出现，
+应先减小 CFL 或细化网格，不建议在每个 kernel 末尾无条件把所有负数裁成零，因为这会
+破坏守恒。
+
+GPU 上对两个 DG 模态分别执行，或把 $(\psi^1,\psi^2)$ 打包为 \texttt{double2}。
+predictor 写入 ping-pong 缓冲，corrector 读旧值与 predictor 后覆盖输出。
+线程按 \texttt{angle} 最快、\texttt{yz} 次快排列，使相邻线程的中心值和相邻面访问保持合并。
+边界只在入流方向置零；出流侧使用内部重构值。
+
+\section*{7. 完整度量角扩散}
+
+\subsection*{7.1 对称九点弱式离散}
+
+令
+\begin{equation}
+ \chi_{ij}=\sqrt{\q_{ij}}\psi_{ij}.                             \tag{77}
+\end{equation}
+原方程中的角度扩散项为
+\begin{equation*}
+ \frac{\rho\sigma_{tr}}2\q^{3/2}
+ \nabla_{\vct w}\cdot\left[\vct G\nabla_{\vct w}(\sqrt\q\,\psi)\right],
+ \qquad \vct w=(u,v).
+\end{equation*}
+令 $\chi=\sqrt\q\,\psi$，并定义
+\begin{equation*}
+ D_G\chi=\nabla_{\vct w}\cdot(\vct G\nabla_{\vct w}\chi),
+ \qquad
+ \vct G=\begin{pmatrix}G^{11}&G^{12}\\G^{12}&G^{22}\end{pmatrix},
+\end{equation*}
+连续弱式为
+\begin{equation}
+ -\int_{\mathcal U} \varphi D_G\chi\,\dd u\dd v
+ =\int_{\mathcal U}(\nabla\varphi)^T\vct G\nabla\chi\,\dd u\dd v,
+ \qquad \chi,\varphi\in H_0^1(\mathcal U).                  \tag{78}
+\end{equation}
+这里试探函数和测试函数在边界上都为零，所以分部积分的边界项消失。矩阵 $\vct G$ 的两个
+特征值为 $q^{-1/2}$ 和 $q^{1/2}$，故处处对称正定，式 (78) 的右端是对称非负双线性型。
+离散时必须保留这个结构；
+不能把两个 $G^{12}$ 混合项分别在 $u$ 面和 $v$ 面独立点采样后再直接拼接。后一种写法对
+变系数 $G^{12}$ 一般不能保证两个混合块互为离散伴随，从而会破坏后续 PCG 所要求的对称性。
+
+角域使用均匀矩形网格。包括边界节点在内，令
+\begin{equation}
+ u_i=u_{\min}+i\Delta u,\quad i=0,\ldots,N_u+1,
+ \qquad
+ v_j=v_{\min}+j\Delta v,\quad j=0,\ldots,N_v+1,              \tag{79}
+\end{equation}
+并在边界节点令 $\chi_{ij}=0$。每个角单元
+$K_{ij}=[u_i,u_{i+1}]\times[v_j,v_{j+1}]$ 使用双线性 $Q^1$ 基函数。参考单元
+$\widehat K=[-1,1]^2$ 上取
+\begin{equation}
+ \widehat N_1=\frac{(1-\xi)(1-\eta)}4,\quad
+ \widehat N_2=\frac{(1+\xi)(1-\eta)}4,\quad
+ \widehat N_3=\frac{(1-\xi)(1+\eta)}4,\quad
+ \widehat N_4=\frac{(1+\xi)(1+\eta)}4.                       \tag{80}
+\end{equation}
+设 $F_K:\widehat K\to K$ 的映射导数矩阵为
+$J_K=\operatorname{diag}(\Delta u/2,\Delta v/2)$。为避免单点降阶积分产生棋盘零模，
+局部刚度矩阵必须至少使用 $2\times2$ Gauss--Legendre 求积：
+\begin{equation}
+ (K_K)_{ab}
+ =|J_K|\sum_{m=1}^{4}\widehat\omega_m
+ \left[J_K^{-T}\widehat\nabla\widehat N_a(\widehat{\vct w}_m)\right]^T
+ \vct G\!\left(F_K(\widehat{\vct w}_m)\right)
+ \left[J_K^{-T}\widehat\nabla\widehat N_b(\widehat{\vct w}_m)\right],      \tag{81}
+\end{equation}
+其中 $\widehat{\vct w}_m=(\pm1/\sqrt3,\pm1/\sqrt3)$，四个权重均为 1。
+同一个局部矩阵 (71) 同时生成 $G^{11}$、$G^{12}$ 和 $G^{22}$ 的贡献，所以两组混合项天然
+成对，而不是事后对两个不一致的面通量作补丁。
+
+将所有 $K_K$ 按共享节点装配成全局刚度矩阵 $K_G$。质量矩阵应先在包含边界节点的完整
+$Q^1$ 空间上作行和集块，再施加齐次 Dirichlet 条件并消去边界自由度；这样均匀网格的
+每个内部节点都有 $M_L=\Delta u\Delta v\,I$。定义
+\begin{equation}
+ D_G=-M_L^{-1}K_G,\qquad
+ -\vct z^TM_LD_G\vct z=\vct z^TK_G\vct z
+ =\sum_K\sum_{m=1}^{4}|J_K|\widehat\omega_m
+ (\nabla z_h)^T\vct G(\nabla z_h)\ge0.                       \tag{82}
+\end{equation}
+因此 $D_G$ 在离散 $L^2$ 内积下自伴且负定；零 Dirichlet 边界排除了常数零模。
+每个 $Q^1$ 节点只与共享单元中的八个邻点耦合，所以 $D_G$ 仍是二阶九点模板。
+该结论来自同一个对称双线性型，而不是对离散矩阵作事后对称化。有限角域上的零 Dirichlet
+边界允许粒子经边界流出，因此这里保证的是内部离散的自伴性和能量耗散性，而不是有限角域
+总角质量严格守恒。
+
+\subsection*{7.2 CN 的加权 SPD 形式}
+
+固定 $(y,z,g,\ell)$，角子步为
+\begin{equation}
+ \partial_x\psi
+ =
+ \frac{\rho\sigma_{tr,g}}2\q^{3/2}D_G\chi.                  \tag{83}
+\end{equation}
+由 $\chi=\sqrt\q \psi$ 得
+\begin{equation}
+ \q^{-2}\partial_x\chi
+ =
+ \frac{\rho\sigma_{tr,g}}2D_G\chi.                          \tag{84}
+\end{equation}
+长度 $\Delta x$ 的 CN 方程为
+\begin{equation}
+ \left(W-\kappa_gD_G\right)\chi^{n+1}
+ =
+ \left(W+\kappa_gD_G\right)\chi^n,\qquad
+ W_{ij}=\q_{ij}^{-2},\quad
+ \kappa_g=\frac{\Delta x\,\rho\sigma_{tr,g}}4.              \tag{85}
+\end{equation}
+式 (85) 的推导如下。由于 $q$ 与深度 $x$ 无关，式 (77) 给出
+$\partial_x\chi=\sqrt\q\,\partial_x\psi$。将式 (83) 代入并乘以 $\sqrt\q$，得到
+\begin{equation*}
+ \partial_x\chi
+ =\frac{\rho\sigma_{tr,g}}2\q^2D_G\chi.
+\end{equation*}
+再乘以 $\q^{-2}$，即得到式 (84)：
+\begin{equation*}
+ \q^{-2}\partial_x\chi
+ =\frac{\rho\sigma_{tr,g}}2D_G\chi.
+\end{equation*}
+空间离散时，对式 (84) 左端采用节点求积，即在节点计算 $q^{-2}$ 后作质量集块。加权质量矩阵为
+$M_{q^{-2},L}=M_LW$，其中 $W=\operatorname{diag}(q_{ij}^{-2})$；两端左乘
+$M_L^{-1}$ 后才得到下面的节点形式。由于均匀网格的 $M_L$ 是标量乘单位阵，这一步同时
+保留了 $D_G$ 的普通矩阵对称性。
+在长度为 $\Delta x$ 的角度扩散步上，对左端的加权导数使用 Crank--Nicolson，右端取
+新旧两端平均：
+\begin{equation*}
+ \q^{-2}\frac{\chi^{n+1}-\chi^n}{\Delta x}
+ =\frac{\rho\sigma_{tr,g}}4D_G
+ \left(\chi^{n+1}+\chi^n\right).
+\end{equation*}
+定义
+\begin{equation*}
+ W_{ij}=\q_{ij}^{-2},
+ \qquad
+ \kappa_g=\frac{\Delta x\,\rho\sigma_{tr,g}}4,
+\end{equation*}
+并将含 $\chi^{n+1}$ 的项移到左边、含 $\chi^n$ 的项留在右边，便得到
+\begin{equation*}
+ \left(W-\kappa_gD_G\right)\chi^{n+1}
+ =\left(W+\kappa_gD_G\right)\chi^n.
+\end{equation*}
+这里 $W$ 是正的对角权矩阵，$D_G$ 是式 (82) 的对称负定扩散离散算子；由于 $D_G$ 负定，
+$W-\kappa_gD_G$ 对称正定，因而可以使用式 (87)--(90) 的 PCG 求解。
+
+\subsection*{7.3 批量 matrix-free PCG}
+
+式 (85) 不组装稀疏矩阵。预计算并常驻 GPU 的几何量为
+\begin{equation}
+ \q_{ij},\quad W_{ij},\quad
+ \vct G\!\left(F_K(\widehat{\vct w}_m)\right),\quad
+ J_K^{-T}\widehat\nabla\widehat N_a(\widehat{\vct w}_m),
+ \qquad a,m=1,\ldots,4.                                     \tag{86}
+\end{equation}
+每个 batch 为一个固定 $(\text{species},g,\ell,y,z)$ 的 $N_u\times N_v$ 角平面。
+PCG 迭代为
+\begin{align}
+ r_0&=b-Ax_0,\qquad z_0=P^{-1}r_0,\qquad p_0=z_0,             \tag{87}\\
+ \alpha_k&=\frac{r_k^Tz_k}{p_k^TAp_k},\qquad
+ x_{k+1}=x_k+\alpha_kp_k,                                    \tag{88}\\
+ r_{k+1}&=r_k-\alpha_kAp_k,\qquad
+ z_{k+1}=P^{-1}r_{k+1},                                      \tag{89}\\
+ \beta_k&=\frac{r_{k+1}^Tz_{k+1}}{r_k^Tz_k},\qquad
+ p_{k+1}=z_{k+1}+\beta_kp_k.                                 \tag{90}
+\end{align}
+其中 $A=W-\kappa_gD_G$，$b=(W+\kappa_gD_G)\chi^n$。
+预条件器可取加权 Jacobi
+\begin{equation}
+ (P^{-1}r)_{ij}=\frac{r_{ij}}{A_{ij,ij}},                    \tag{91}
+\end{equation}
+或使用固定次数 Chebyshev/几何多重网格。
+
+当 $N_uN_v\le1024$ 时，一个 CUDA block 负责一个角平面：
+
+\begin{enumerate}
+\item 每个线程负责一个角点，$\chi,r,p,z$ 放入 shared memory；
+\item 用式 (81)--(82) 的单元矩阵作用并装配 matrix-free 九点 stencil；
+\item 点积用 warp shuffle 加 block reduction；
+\item 对所有 batch 使用相同的最大迭代次数，收敛平面用 active mask 停止更新，
+避免不同 block 的 host 端同步；
+\item 终止条件取
+\[
+ \|r_k\|_2/\|b\|_2<\varepsilon_{\rm PCG},
+ \qquad \varepsilon_{\rm PCG}=10^{-8}\sim10^{-10}.
+\]
+\end{enumerate}
+
+若角网格更大，使用 cooperative groups 或每个平面多个 block 的全局 PCG。
+材料和能群决定 $\kappa_g$，几何 stencil 不变；可按材料、能群对 batch 排序，减少分支。
+
+\subsection*{7.4 PCG 不熟悉时的理解方式}
+
+角扩散本质上是在角度平面上解一个椭圆型方程，和二维热方程的一次隐式步很像。
+直接把所有角点写成一个稠密矩阵既浪费显存，也会产生大量零元素；matrix-free 的做法
+是只保留九点模板需要的邻居，每次计算 $A x$ 时现场套用式 (81)--(82)。
+
+PCG（预条件共轭梯度）可以看成“反复修正猜测解 $x$”的迭代器：
+\begin{enumerate}
+\item 先算残差 $r=b-Ax$，它表示当前解还差多少；
+\item 用预条件器 $P^{-1}$ 对残差做一个便宜的缩放，修正不同角点的量纲差异；
+\item 沿一个共轭方向 $p$ 前进，直到残差足够小。
+\end{enumerate}
+式 (85) 的左端矩阵必须是对称正定，PCG 才有理论保证；这正是先写成加权形式
+$W-\kappa_gD_G$ 的原因。实现中应同时记录初始残差、最终残差和迭代次数。若迭代次数
+随网格加密快速增长，通常说明预条件器太弱或角边界离散破坏了对称性。
+
+PCG 容差不应盲目设得极小。若空间/能量网格离散误差约为 $10^{-5}$，把线性系统残差
+压到 $10^{-12}$ 只会浪费时间；一个常用原则是让 PCG 误差至少比目标离散误差小两个数量级。
+
+\section*{8. 小角近似下的 separable real DST 快速路径}
+
+若主动采用
+\begin{equation}
+ |u|,|v|\ll1,\qquad \q\simeq1,\qquad \vct G\simeq I,         \tag{92}
+\end{equation}
+则式 (83) 退化为
+\begin{equation}
+ \partial_x\psi
+ =D_g(\partial_{uu}\psi+\partial_{vv}\psi),\qquad
+ D_g=\frac{\rho\sigma_{tr,g}}2.                             \tag{93}
+\end{equation}
+零边界下的离散正弦模态为
+\begin{equation}
+ S^u_{\mu,a}=\sin\frac{\pi(\mu+1)(a+1)}{N_u+1},\qquad
+ S^v_{\nu,b}=\sin\frac{\pi(\nu+1)(b+1)}{N_v+1}.              \tag{94}
+\end{equation}
+正特征值定义为
+\begin{align}
+ \lambda_\mu^u&=
+ \frac{2-2\cos[\pi(\mu+1)/(N_u+1)]}{\Delta u^2},\\
+ \lambda_\nu^v&=
+ \frac{2-2\cos[\pi(\nu+1)/(N_v+1)]}{\Delta v^2}.             \tag{95}
+\end{align}
+CN 谱因子为
+\begin{equation}
+ r_{g,\mu,\nu}
+ =
+ \frac{2/\Delta x-D_g(\lambda_\mu^u+\lambda_\nu^v)}
+ {2/\Delta x+D_g(\lambda_\mu^u+\lambda_\nu^v)}.             \tag{96}
+\end{equation}
+
+令角平面矩阵 $\Psi\in\R^{N_v\times N_u}$，二维 DST 可分为四个实矩阵阶段：
+\begin{align}
+ Y&=\Psi(S^u)^T,                                             \tag{97}\\
+ Z&=R_g\odot(\alpha S^vY),\qquad
+ \alpha=\frac4{(N_u+1)(N_v+1)},                             \tag{98}\\
+ W&=(S^v)^TZ,                                                \tag{99}\\
+ \Psi^{\rm new}&=WS^u.                                      \tag{100}
+\end{align}
+GPU 上分别对应 forward-$u$、forward-$v$+CN factor、inverse-$v$、inverse-$u$
+四个 real kernel，也可替换为 batched GEMM 或 fused shared-memory tile。
+该路径避免 odd extension 和 complex FFT，内存流量显著小于二维复 FFT。
+
+必须明确：式 (97)--(100) 只求解式 (93)，不能求解完整的式 (83)。
+建议同时计算角域诊断量
+\begin{equation}
+ \epsilon_{\rm metric}
+ =
+ \frac{\|(D_{\rm exact}-D_{\rm FE})\psi\|_2}
+ {\|D_{\rm exact}\psi\|_2+\epsilon},                            \tag{101}
+\end{equation}
+只有在误差满足应用阈值时才把 DST 作为生产路径。
+
+\section*{9. 数据布局、显存和流式执行}
+
+\subsection*{9.1 统一索引}
+
+推荐主状态布局
+\begin{equation}
+ \texttt{psi[species][mode][g][yz][angle]},                    \tag{102}
+\end{equation}
+其中
+\begin{equation}
+ \texttt{angle}=jN_u+i,\qquad
+ \texttt{yz}=rN_y+p,\qquad
+ \texttt{lane}=yz\,N_uN_v+\texttt{angle}.                   \tag{103}
+\end{equation}
+该布局同时满足：
+
+\begin{itemize}
+\item 能量 kernel：固定 $g$，线程沿 lane 连续读取；
+\item 角 kernel：固定 $(g,yz)$ 的整个角平面连续；
+\item 输运 kernel：相邻线程覆盖相邻 angle，访问 $YZ$ 邻居时仍形成连续段；
+\item 灾变源：输出能量 tile 写入连续 lane。
+\end{itemize}
+
+两个 DG 模态可分为 SoA 数组 \texttt{psi\_mode1}、\texttt{psi\_mode2}，也可用 \texttt{double2}。
+能量 block Thomas 对两个分量同时运算时 \texttt{double2} 更自然；角/输运单模态 kernel
+若分别并发执行，SoA 更容易获得连续访问。实际实现可保留 SoA，并在能量 kernel 中成对加载。
+
+\subsection*{9.2 显存估算}
+
+单个双精度相空间数组占用
+\begin{equation}
+ M_{\rm one}=8GN_yN_zN_uN_v\ \text{bytes}.                  \tag{104}
+\end{equation}
+主/次粒子、两个 DG 模态仅状态就需要
+\begin{equation}
+ M_{\rm state}=4M_{\rm one}.                                \tag{105}
+\end{equation}
+以 $G=500$、$N_y=N_z=80$、$N_u=N_v=20$ 为例，
+\begin{equation}
+ M_{\rm state}\approx
+ 4\times8\times500\times80^2\times20^2
+ \approx40.96\ {\rm GB},                                    \tag{106}
+\end{equation}
+尚未包含 predictor、PCG 和源缓冲。因此完整论文网格通常需要流式或多 GPU。
+
+\subsection*{9.3 两类分块}
+
+能量 CN 含 SIPG 时，每个 lane 必须同时访问全部 $G$ 个能群。因此能量阶段采用
+\begin{equation}
+ \text{lane chunk}\times\text{all energy groups}.            \tag{107}
+\end{equation}
+lane chunk 必须按完整角平面对齐，使同一 $(y,z)$ 的 $N_uN_v$ 角点不被拆开。
+
+横向输运和角扩散在能群之间独立，采用
+\begin{equation}
+ \text{energy chunk}\times\text{full }(y,z,u,v)\text{ plane}. \tag{108}
+\end{equation}
+横向分块需要 $YZ$ halo；角扩散需要完整角平面。推荐 backing store 使用 energy-major
+格式，并在能量阶段通过 lane chunk 读取所有能群。使用 pinned host memory、双缓冲和
+三个 stream：
+\begin{equation}
+ \text{H2D}(k+1)\ \parallel\ \text{compute}(k)\
+ \parallel\ \text{D2H}(k-1).                                \tag{109}
+\end{equation}
+
+\subsection*{9.4 避免整数组复制}
+
+两个能量半步在 ping/pong 状态之间交替：
+\begin{equation}
+ \psi_{\rm in}\xrightarrow{\mathcal E_h}\psi_{\rm out}
+ \xrightarrow{\mathcal T_h\mathcal A\mathcal T_h}
+ \psi_{\rm out}
+ \xrightarrow{\mathcal E_h}\psi_{\rm in}.                      \tag{110}
+\end{equation}
+通过交换指针而不是 device-to-device 全数组复制。主粒子旧端点只在构造式 (63) 所需范围内保存。
+若源只使用常数 DG 模态，可不保存主粒子的斜率端点。
+
+\section*{10. 剂量和 IDD 的离散}
+
+为避免后面的剂量公式脱离待求模型，先在这里完整重写第一页原方程：
+\begin{equation}
+\begin{aligned}
+ \frac{\partial\psi}{\partial x}
+ +u\frac{\partial\psi}{\partial y}
+ +v\frac{\partial\psi}{\partial z}
+={}&\rho\frac{\sigma_{tr}}2(1+u^2+v^2)^{3/2}
+ \Biggl\{
+ \frac{\partial}{\partial u}
+ \left[\frac{1+u^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}
+ +\frac{\partial}{\partial u}
+ \left[\frac{uv}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}\\
+ &\quad+
+ \frac{\partial}{\partial v}
+ \left[\frac{vu}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}
+ +\frac{\partial}{\partial v}
+ \left[\frac{1+v^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}
+ \Biggr\}\bigl((1+u^2+v^2)^{1/2}\psi\bigr)\\
+ &+\rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi\bigr)
+ +\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi\bigr)\\
+ &+\int_{-2}^{2}\int_{-2}^{2}\int_E^\infty
+ \sigma_{c,s}(1+u'^2+v'^2)^{-1}\psi(\vct r,u',v',E')
+ \dd E'\dd v'\dd u'
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi .
+\end{aligned}
+\tag{111}
+\end{equation}
+
+横向输运项和角扩散项只搬运相空间分布，不直接进入参考论文式 (24) 的局部能量沉积。
+计算 $P_{\rm dep}$ 时只使用上式中的三类能量移除项：停止本领、能量涨落和灾变总损失。
+含 $\sigma_{c,s}$ 的三重积分源只用于生成和推进二次粒子分布，不直接放入式 (26) 风格的
+剂量积分。后文不再用 $L_E,L_S,L_T,L_c,Q_s$ 等中间字母替代原方程项。
+
+下面补出从参考论文式 (6) 到本节角度积分的变量变换。令参考论文式 (6) 中的原始角向
+相空间密度为 $f(r,\Omega,E)$，并采用
+\begin{equation}
+ \mu=\cos\vartheta,\qquad
+ \eta=\sin\vartheta\cos\varphi,\qquad
+ \xi=\sin\vartheta\sin\varphi,
+ \qquad
+ u=\frac{\eta}{\mu},\quad v=\frac{\xi}{\mu} .
+ \tag{111a}
+\end{equation}
+在前向角域 $\mu>0$ 内，
+\begin{equation}
+ q=1+u^2+v^2,\qquad
+ \mu=q^{-1/2},\qquad
+ u=\tan\vartheta\cos\varphi,\quad
+ v=\tan\vartheta\sin\varphi .
+ \tag{111b}
+\end{equation}
+由
+\begin{equation}
+ \left|\frac{\partial(u,v)}{\partial(\vartheta,\varphi)}\right|
+ =\tan\vartheta\,\sec^2\vartheta,
+ \qquad
+ d\Omega=\sin\vartheta\,d\vartheta\,d\varphi
+ =\cos^3\vartheta\,du\,dv
+ =q^{-3/2}\,du\,dv .
+ \tag{111c}
+\end{equation}
+为了把式 (6) 左端的 $\mu\partial_x+\eta\partial_y+\xi\partial_z$ 化为
+$\partial_x+u\partial_y+v\partial_z$，式 (111) 使用了缩放后的未知量
+\begin{equation}
+ \widetilde\psi=\mu f=q^{-1/2}f,
+ \qquad f=\sqrt q\,\widetilde\psi .
+ \tag{111d}
+\end{equation}
+这也解释了式 (111) 中的散射源权重：
+\begin{equation}
+ f(r,\Omega',E')\,d\Omega'
+ =\bigl(\sqrt{q'}\,\widetilde\psi(r,u',v',E')\bigr)
+   q'^{-3/2}\,du'\,dv'
+ =q'^{-1}\widetilde\psi(r,u',v',E')\,du'\,dv' .
+ \tag{111e}
+\end{equation}
+因此，式 (111) 中省略波浪号后的 $\psi$ 实际表示 $\widetilde\psi$；物理角度积分则必须保留
+\begin{equation}
+ \int f\,d\Omega=\int q^{-1}\psi\,du\,dv,
+ \qquad
+ \mathcal J_\Omega(u,v):=q^{-3/2}=(1+u^2+v^2)^{-3/2} .
+ \tag{111f}
+\end{equation}
+若直接使用式 (111) 右端已经包含的 $\sqrt q$ 系数，等价地就是在整个被积函数外乘
+$\mathcal J_\Omega$；这样 $\mathcal J_\Omega\sqrt q=q^{-1}$，与式 (111e) 一致。
+参考论文式 (24) 基于小角模型 $q\simeq1$，所以该因子在那里近似为 1；完整角度模型的剂量
+积分不能省略它。
+
+为直接对应程序输出的黑、红、绿、紫四条总 IDD，下面把每种方式的 primary 和 secondary
+都直接写成第一页原方程中的项，不再引入材料项、角扩散项或三重积分源的缩写。
+
+\paragraph{第一种计算方式（黑线：材料 IDD）}
+primary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},p}^{\mathrm I}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,(1+u^2+v^2)^{-3/2}\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_p\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_p\bigr)
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi_p
+ \Biggr]\dd u\dd v\dd E .
+\end{aligned}
+\tag{112}
+\end{equation}
+secondary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},s}^{\mathrm I}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,(1+u^2+v^2)^{-3/2}\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_s\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_s\bigr)
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi_s
+ \Biggr]\dd u\dd v\dd E .
+\end{aligned}
+\tag{113}
+\end{equation}
+这是参考论文式 (24) 在完整角度变量和物理雅可比下的对应形式；在 $q\simeq1$ 时退化为论文式
+(24)。三重积分源已通过 $\psi_s$ 间接进入 secondary，但不在
+$P_{{\rm dep},s}^{\mathrm I}$ 中再次积分。
+
+\paragraph{第二种计算方式（红线：材料 IDD 加角边界项）}
+primary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},p}^{\mathrm{II}}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_p\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_p\bigr)
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi_p
+ \Biggr]\dd u\dd v\dd E\\
+ &-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)
+ \frac{\rho\sigma_{tr}}2(1+u^2+v^2)^{3/2}\Biggl\{
+ \frac{\partial}{\partial u}
+ \left[\frac{1+u^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}\\
+ &\qquad+\frac{\partial}{\partial u}
+ \left[\frac{uv}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}
+ +\frac{\partial}{\partial v}
+ \left[\frac{vu}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}\\
+ &\qquad+\frac{\partial}{\partial v}
+ \left[\frac{1+v^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}
+ \Biggr\}\bigl((1+u^2+v^2)^{1/2}\psi_p\bigr)\dd u\dd v\dd E .
+\end{aligned}
+\tag{114}
+\end{equation}
+secondary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},s}^{\mathrm{II}}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_s\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_s\bigr)
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi_s
+ \Biggr]\dd u\dd v\dd E\\
+ &-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)
+ \frac{\rho\sigma_{tr}}2(1+u^2+v^2)^{3/2}\Biggl\{
+ \frac{\partial}{\partial u}
+ \left[\frac{1+u^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}\\
+ &\qquad+\frac{\partial}{\partial u}
+ \left[\frac{uv}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}
+ +\frac{\partial}{\partial v}
+ \left[\frac{vu}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}\\
+ &\qquad+\frac{\partial}{\partial v}
+ \left[\frac{1+v^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}
+ \Biggr\}\bigl((1+u^2+v^2)^{1/2}\psi_s\bigr)\dd u\dd v\dd E .
+\end{aligned}
+\tag{115}
+\end{equation}
+
+\paragraph{第三种计算方式（绿线：secondary 直接加入三重积分源）}
+primary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},p}^{\mathrm{III}}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_p\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_p\bigr)
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi_p
+ \Biggr]\dd u\dd v\dd E .
+\end{aligned}
+\tag{116}
+\end{equation}
+secondary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},s}^{\mathrm{III}}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_s\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_s\bigr)
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi_s\\
+ &\quad+\int_{-2}^{2}\!\int_{-2}^{2}\!\int_E^\infty
+ \sigma_{c,s}(\vct r,u',v',E'\!\to u,v,E)
+ (1+u'^2+v'^2)^{-1}\psi_p(\vct r,u',v',E')
+ \dd E'\dd v'\dd u'\Biggr]\dd u\dd v\dd E .
+\end{aligned}
+\tag{117}
+\end{equation}
+由于最外层有负号，正的源能量矩会降低 $P_{{\rm dep},s}^{\mathrm{III}}$。这是一条能量平衡诊断，
+不是参考论文式 (24) 定义的材料剂量。
+
+\paragraph{第四种计算方式（紫线：第三种方式加角边界项）}
+primary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},p}^{\mathrm{IV}}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_p\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_p\bigr)
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi_p
+ \Biggr]\dd u\dd v\dd E\\
+ &-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)
+ \frac{\rho\sigma_{tr}}2(1+u^2+v^2)^{3/2}\Biggl\{
+ \frac{\partial}{\partial u}
+ \left[\frac{1+u^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}\\
+ &\qquad+\frac{\partial}{\partial u}
+ \left[\frac{uv}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}
+ +\frac{\partial}{\partial v}
+ \left[\frac{vu}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}\\
+ &\qquad+\frac{\partial}{\partial v}
+ \left[\frac{1+v^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}
+ \Biggr\}\bigl((1+u^2+v^2)^{1/2}\psi_p\bigr)\dd u\dd v\dd E .
+\end{aligned}
+\tag{118}
+\end{equation}
+secondary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},s}^{\mathrm{IV}}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_s\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_s\bigr)
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi_s\\
+ &\quad+\int_{-2}^{2}\!\int_{-2}^{2}\!\int_E^\infty
+ \sigma_{c,s}(\vct r,u',v',E'\!\to u,v,E)
+ (1+u'^2+v'^2)^{-1}\psi_p(\vct r,u',v',E')
+ \dd E'\dd v'\dd u'\Biggr]\dd u\dd v\dd E\\
+ &-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)
+ \frac{\rho\sigma_{tr}}2(1+u^2+v^2)^{3/2}\Biggl\{
+ \frac{\partial}{\partial u}
+ \left[\frac{1+u^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}\\
+ &\qquad+\frac{\partial}{\partial u}
+ \left[\frac{uv}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}
+ +\frac{\partial}{\partial v}
+ \left[\frac{vu}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial u}\\
+ &\qquad+\frac{\partial}{\partial v}
+ \left[\frac{1+v^2}{(1+u^2+v^2)^{1/2}}\right]\frac{\partial}{\partial v}
+ \Biggr\}\bigl((1+u^2+v^2)^{1/2}\psi_s\bigr)\dd u\dd v\dd E .
+\end{aligned}
+\tag{119}
+\end{equation}
+
+\paragraph{第五种计算方式（复制式 (112)--(113)，主粒子去除灾变损失）}
+为便于把式 (112)--(113) 作为单独的第五种计分路径实现，下面将其完整复制一遍；式 (120)
+仅保留主粒子的停止本领和能量涨落项，去掉 $-\sigma_{c,t}\sqrt q\,\psi_p$，式 (121) 保持不变。
+该方式用于检查去除主粒子灾变损失后的剂量贡献。
+primary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},p}^{\mathrm V}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_p\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_p\bigr)
+ \Biggr]\dd u\dd v\dd E .
+\end{aligned}
+\tag{120}
+\end{equation}
+secondary 为
+\begin{equation}
+\begin{aligned}
+ P_{{\rm dep},s}^{\mathrm V}
+={}&-\int_{E_{\min}}^{E_{\max}}\!\int_{-2}^{2}\!\int_{-2}^{2}
+ E\,\mathcal J_\Omega(u,v)\Biggl[
+ \rho(1+u^2+v^2)^{1/2}
+ \frac{\partial}{\partial E}\bigl(S(\vct r,E)\psi_s\bigr)\\
+ &\quad+\frac{\rho(1+u^2+v^2)^{1/2}}2
+ \frac{\partial^2}{\partial E^2}\bigl(T(\vct r,E)\psi_s\bigr)
+ -\sigma_{c,t}(\vct r,E)(1+u^2+v^2)^{1/2}\psi_s
+ \Biggr]\dd u\dd v\dd E .
+\end{aligned}
+\tag{121}
+\end{equation}
+
+五种方式的总输出统一为
+\[
+ P_{{\rm dep},{\rm total}}^{k}=P_{{\rm dep},p}^{k}+P_{{\rm dep},s}^{k},
+ \qquad k\in\{\mathrm I,\mathrm{II},\mathrm{III},\mathrm{IV},\mathrm V\}.
+\]
+第二、第四种直接对原方程的完整角扩散项取能量矩；每个角度积分都包含
+$\mathcal J_\Omega=q^{-3/2}$。这里不能把该雅可比与原方程中的
+$(1+u^2+v^2)^{3/2}$ 混淆，也不能把该积分简化成纯边界通量。
+第一种方式是正式材料 IDD；第五种与第二至第四种一样，应明确标为诊断输出。
+
+\begin{center}
+  \includegraphics[width=0.98\textwidth,height=0.82\textheight,keepaspectratio]
+    {../results/four_case_primary_total_matrix.png}
+
+  {\small 按式 (112)--(119)（含 $\mathcal J_\Omega=q^{-3/2}$）重算的前四种计算方式 primary 与 total IDD 对比}
+\end{center}
+
+\clearpage
+\begin{center}
+  \includegraphics[width=0.98\textwidth,height=0.82\textheight,keepaspectratio]
+    {../results/eq112_113_idd.png}
+
+  {\small 式 (112) primary 与式 (112)+(113) total 的独立 IDD，所有角度求积均含
+  $\mathcal J_\Omega=q^{-3/2}$。求解器网格为
+  $N_x\times N_y\times N_z=2000\times10\times10$、$N_g=500$，
+  $N_\mu\times N_{\rm om}=11\times11$；图中深度方向 $5\,\mathrm{cm}$ 和
+  IDD 方向 $0.002$ solver units 是显示刻度，不是求解网格步长。}
+\end{center}
+
+上面五种方式是连续积分定义。GPU 实现时，角积分再用 $(u_i,v_j)$ 节点和有效权重
+\[
+ \omega_{ij}^{\rm phys}=\omega_i^u\omega_j^v\mathcal J_\Omega(u_i,v_j)
+\]
+作数值求积；能量积分划分为能量组 $K_g$。若原方程中的任一
+离散项 $A_h$ 在 $K_g$ 上写为
+\begin{equation}
+ A_h|_{K_g}=[A]_g^1\phi_g^1+[A]_g^2\phi_g^2,
+ \qquad \phi_g^1=1,\qquad
+ \phi_g^2=\frac{2(E-E_g)}{\Delta E_g},
+ \qquad
+ \int_{K_g}EA_h\dd E
+ =E_g\Delta E_g[A]_g^1+\frac{(\Delta E_g)^2}{6}[A]_g^2.    \tag{122}
+\end{equation}
+方括号 $[A]_g^1,[A]_g^2$ 表示该原方程项经过与能量 CN 完全相同的 $P^1$-DG
+弱离散和质量矩阵除法后得到的两个系数。这里的 $1/6$ 是精确基函数矩
+$\int_{K_g}E\phi_g^2\dd E=(\Delta E_g)^2/6$，不是点值近似或调节参数。
+
+\subsection*{10.1 可选剂量泛函及其用途}
+
+程序可以输出下列曲线，但必须在文件头或运行日志中记录粒子分量和保留的原方程项：
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash\ttfamily}p{4.4cm}p{6.5cm}X}
+\toprule
+输出名称 & 第一种计算方式中保留的原方程项 & 用途与限制\\
+\midrule
+primary-eq24
+& 主粒子的停止本领、能量涨落和 $-\sigma_{c,t}(1+u^2+v^2)^{1/2}\psi_p$
+& 第一种计算方式的主粒子结果，对应参考论文式 (24)。\\
+secondary-eq24
+& 二次粒子的停止本领、能量涨落和 $-\sigma_{c,t}(1+u^2+v^2)^{1/2}\psi_s$
+& 与主粒子完全同式，只把 $\psi_p$ 换为 $\psi_s$。\\
+total-eq24
+& 分别计算 primary-eq24 和 secondary-eq24 后相加
+& 第一种计算方式的默认总输出；三重积分源不直接进入剂量。\\
+primary-continuous
+& 主粒子的停止本领和能量涨落；删除主粒子灾变总损失
+& 排除灾变损失的电磁连续沉积诊断，不是论文式 (26)。\\
+stopping-only
+& 对选定粒子分量只保留 $\rho(1+u^2+v^2)^{1/2}\partial_E(S\psi_a)$
+& 检查停止本领和射程；省略涨落、损失和源，不作为总剂量。\\
+no-straggling-dose
+& 从选定粒子分量中删除 $\partial_E^2(T\psi_a)$ 项
+& 仅用于量化涨落项贡献，不应与启用涨落的 CN 状态冒充同一离散公式。\\
+no-catastrophic-loss
+& 从选定粒子分量中删除 $-\sigma_{c,t}(1+u^2+v^2)^{1/2}\psi_a$
+& 检查灾变总损失对曲线的影响，不是论文式 (26)。\\
+\bottomrule
+\end{tabularx}
+\end{center}
+若继续输运二次、三次及更高散射阶次，则每一阶状态仍用三重积分源生成，但每一阶的
+Eq.24 风格剂量都只使用第一种计算方式的同一套停止本领、能量涨落和灾变总损失三项，最后
+把各阶未归一化结果相加。
+
+\subsection*{10.2 低能截止只能计入一次}
+
+参考论文式 (24) 在有限区间 $[E_{\min},E_{\max}]$ 上积分。若第一种计算方式中
+$\partial_E(S\psi_p)$、$\partial_E^2(T\psi_p)$ 及对应的 $\psi_s$ 项使用了完整 DG
+$E_{\min}$ 出流残量，则式 (122) 的能量矩已经包含出流携带的剩余能量。另一种实现可以
+先从这四个原方程导数项中删除 $E_{\min}$ 边界残量，再把差值定义为
+\begin{equation*}
+ P_{\rm cutoff}
+ :=P_{\rm dep}^{\text{材料项使用完整 DG 出流}}
+ -P_{\rm dep}^{\text{材料项删除 }E_{\min}\text{ 边界残量}} .
+\end{equation*}
+于是剂量只能在下面两个严格等价、互斥的方案中选择一个：
+\begin{equation}
+ D(x,y,z)=\frac1{\rho(x,y,z)}
+ \begin{cases}
+ P_{\rm dep}^{\rm full}(x,y,z),
+ &\text{完整算子方案（推荐）},\\[0.25em]
+ P_{\rm dep}^{\rm int}(x,y,z)+P_{\rm cutoff}(x,y,z),
+ &\text{边界残量分离方案}.
+  \end{cases}                                                 \tag{123}
+\end{equation}
+两者满足 $P_{\rm dep}^{\rm full}=P_{\rm dep}^{\rm int}+P_{\rm cutoff}$。
+禁止计算 $P_{\rm dep}^{\rm full}+P_{\rm cutoff}$，否则同一份低能剩余能量会被计算两次。
+
+横向积分剂量为
+\begin{equation}
+ \mathrm{IDD}(x)
+ =
+ \sum_{p,r}D(x,y_p,z_r)\Delta y\Delta z.                    \tag{124}
+\end{equation}
+
+作为数值基准，下图给出了按照参考论文第 4 节参数运行 FLUKA 后得到的总剂量
+IDD 曲线。FLUKA 的深度方向取为 $z$，对应本文的推进方向 $x$；每个深度 bin 对横向
+$y,z$ 网格求和，并分别对每条曲线的 Bragg 峰归一化。总剂量计分包含初级质子和所有
+被输运的次级粒子，因此可用于检验本文第一种计算方式及式 (122)--(123) 的物理量级和射程位置，但不应
+与只保留主粒子或一次散射的中间量逐点等同。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.98\textwidth]{../idd/idd_total_curves.png}
+  \caption{FLUKA 总剂量积分深度剂量（IDD）。水和骨模体均采用 40 cm 深度、
+  $[-4,4]$\,cm 横向范围和 0.01 cm 深度 bin；曲线按各自 Bragg 峰归一化。}
+  \label{fig:fluka-idd-total}
+\end{figure}
+
+GPU 上每个 block 处理连续 lane，先在寄存器中分别累积主、次粒子的停止本领、
+能量涨落和灾变总损失能群矩，
+再用 warp shuffle 和 shared memory 做块归约，最后对块和做第二级归约。
+深度样本坐标统一定义为步终点
+\begin{equation}
+ x_{n+1}=(n+1)\Delta x,                                     \tag{125}
+\end{equation}
+避免 Bragg 峰位置出现未说明的 $\Delta x$ 偏移。
+
+\subsection*{10.3 剂量公式的逐步解释}
+
+剂量不是“把所有粒子数相加”。一个粒子状态还带有能量，所以需要做三次处理：
+\begin{enumerate}
+\item 对能量组求 $E$ 加权积分，得到该组携带的能量变化；
+\item 对方向变量按 $du\,dv$ 求积，并同时乘以物理角度雅可比
+      $\mathcal J_\Omega=q^{-3/2}$；
+\item 用材料密度 $\rho$ 换算成单位质量能量，即剂量。
+\end{enumerate}
+式 (122) 是第 1 步在 $P^1$-DG 基底下的精确积分，而不是额外的近似。
+
+四种计算方式最外层的负号容易困惑：原方程的停止、涨落和灾变总损失使粒子能量矩降低，
+取负号后才得到正的沉积率。在第一种正式材料计分中，三重积分源只改变二次粒子状态
+$\psi_s$，不直接进入 $P_{{\rm dep},s}^{\mathrm I}$；第三、第四种则有意把其能量矩加入 secondary，
+作为对照诊断。建议代码分别输出主、次粒子的三个原方程项及所选 cutoff
+方案；只看最终总剂量无法发现符号错误。
+
+当粒子能量降到 $E_{\min}$ 以下时，计算域不再解析其后续运动。若使用完整 DG 出流算子，
+这份剩余能量已经在式 (122) 中；若使用内部算子，则必须按式 (123) 的第二种方案补回。
+提高 $E_{\min}$ 会放大该项，所以两种实现应做数值一致性测试。
+
+\section*{11. 完整 GPU 算法}
+
+\begin{lstlisting}[language={},caption={一个深度步的主/次粒子 GPU 推进}]
+输入: psi_p, psi_s, dx, material map, cached energy factors
+h = dx / 2
+
+# 第一个 energy half-step
+save primary endpoint psi_p_old
+psi_p = energy_block_thomas_CN(psi_p, source=0, h)
+Qmid = 0.5 * (C(psi_p_old) + C(psi_p))
+psi_s = energy_block_thomas_CN(psi_s, source=Qmid, h)
+
+# species-block-diagonal stages: two CUDA streams
+parallel for species in {primary, secondary}:
+    psi_star = transport_MUSCL_predict(psi, h)
+    psi     = transport_MUSCL_correct(psi, psi_star, h)
+
+    if exact_metric:
+        psi = batched_metric_angle_CN_PCG(psi, dx)
+    else if explicitly_accept_small_angle:
+        psi = separable_real_DST_CN(psi, dx)
+
+    psi_star = transport_MUSCL_predict(psi, h)
+    psi     = transport_MUSCL_correct(psi, psi_star, h)
+
+# 第二个 energy half-step
+save primary endpoint psi_p_old
+psi_p = energy_block_thomas_CN(psi_p, source=0, h)
+Qmid = 0.5 * (C(psi_p_old) + C(psi_p))
+psi_s = energy_block_thomas_CN(psi_s, source=Qmid, h)
+
+# 按第一种计算方式逐项计算材料 IDD，主、次粒子使用同一材料积分块
+primary_terms = rho*sqrt(1+u*u+v*v)*dE(S*psi_p)
+              + rho*sqrt(1+u*u+v*v)/2*dEE(T*psi_p)
+              - sigma_ct*sqrt(1+u*u+v*v)*psi_p
+secondary_terms = rho*sqrt(1+u*u+v*v)*dE(S*psi_s)
+                + rho*sqrt(1+u*u+v*v)/2*dEE(T*psi_s)
+                - sigma_ct*sqrt(1+u*u+v*v)*psi_s
+physical_angle_weights = uv_weights * (1+u*u+v*v)**(-1.5)
+Pdep_primary = -reduce_E_angle(primary_terms, E_weight, physical_angle_weights)
+Pdep_secondary = -reduce_E_angle(secondary_terms, E_weight, physical_angle_weights)
+Pdep = Pdep_primary + Pdep_secondary
+if cutoff_mode == "separated":
+    dose = (Pdep_without_boundary_outflow + Pcutoff) / rho
+else:
+    dose = Pdep / rho                # full-operator，推荐；不要再加 Pcutoff
+输出: psi_p, psi_s, 主/次各三个原方程项, Pcutoff, dose, particle/energy balance
+\end{lstlisting}
+
+异质介质中，所有系数在当前深度步中点 $x_{n+1/2}$ 取值。材料界面应与深度网格面对齐；
+若一个深度步跨越界面，应把该步拆开。显式输运子步先检查式 (75)，必要时自动子循环。
+
+\section*{12. 与原论文算法的相同点和实现性修改}
+
+\begin{center}
+\small
+\begin{tabularx}{\textwidth}{>{\bfseries}p{2.8cm}XX}
+\toprule
+环节 & 原论文思路 & 本文 GPU 实现\\
+\midrule
+深度变量 &
+把 $x$ 当作时间并作 Strang 分裂 &
+相同，保持 $E/2\to T/2\to A\to T/2\to E/2$\\
+\addlinespace
+能量离散 &
+$P^1$-DG，CN，SIPG 涨落 &
+相同数学结构；改写为 $2\times2$ 块三对角，因子缓存，lane 并行 block Thomas\\
+\addlinespace
+横向输运 &
+MUSCL；正文建议各子步 CN &
+使用显式 MUSCL--Heun，避免 GPU 上每个角度/能群求解 $YZ$ 隐式系统\\
+\addlinespace
+角扩散 &
+小角常系数拉普拉斯，DST/CN &
+主路径保留题图完整度量，用 matrix-free batched PCG；小角时可选 real DST\\
+\addlinespace
+二次源 &
+源迭代，论文算例主要保留一次散射 &
+保留主/次两套状态；每个能量半步使用主粒子两端中心源，CSR/tiled kernel\\
+\addlinespace
+剂量 &
+由能量方程右端积分 &
+主、次粒子分别复用停止本领、能量涨落和灾变总损失的同一 DG 剂量公式；
+灾变散射积分源只用于推进次级状态，不直接进入剂量积分\\
+\addlinespace
+内存 &
+论文主要讨论数学并行性 &
+energy-major 布局、lane/energy 两类 chunk、双缓冲和多 stream\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section*{13. 稳定性、收敛和验收}
+
+\subsection*{13.1 数值条件}
+
+\begin{enumerate}
+\item 输运 CFL 必须满足式 (75)，否则对子步做式 (76) 的子循环。
+\item CN 能量和角扩散没有显式稳定性限制，但 $\Delta x$ 仍受分裂误差和物理系数变化限制。
+\item PCG 误差应比网格离散误差小至少两个数量级。
+\item SIPG penalty 必须保持正定；推荐使用式 (36) 的 $T$ 加权形式。
+\item 不对整个状态无条件裁零。式 (61) 中的 $\max(\psi^1,0)$ 是源构造的保正措施；
+若主状态出现大范围负值，应细化网格或修改限制器。
+\end{enumerate}
+
+\subsection*{13.2 单元测试}
+
+\begin{enumerate}
+\item 令 $u,v\to0$，完整角 PCG 结果应收敛到 DST 结果。
+\item 制造角解析解，验证式 (78)--(82) 的二阶收敛和 $A$ 的对称正定性。
+\item 令 $T=0$、$S$ 常数，能量解应向低能平移；验证式 (29) 的低能面符号。
+\item 开启 $T$ 后，对 block Thomas 与 CPU 稠密求解作逐元素比较。
+\item 用固定 $(u,v)$ 的高斯平移验证 MUSCL--Heun 二阶误差和 CFL 子循环。
+\item 对灾变核检查式 (65)，并比较端点中心源与只用步末源的深度二阶误差。
+\item 对 full-memory 与 streaming 模式做逐步位级或容差内一致性比较。
+\end{enumerate}
+
+\subsection*{13.3 整体验收量}
+
+依次加密 $\Delta x$、$\Delta E$、$\Delta y,\Delta z$ 和 $\Delta u,\Delta v$，输出
+\begin{equation}
+ \mathrm{BP},\quad \mathrm{P90},\quad \mathrm{D90},\quad
+ \mathrm{D20},\quad \mathrm{FWHM},\quad
+  \epsilon_{\rm energy}.                                    \tag{126}
+\end{equation}
+其中全局能量闭合误差为
+\begin{equation}
+ \epsilon_{\rm energy}
+ =
+ \frac{|E_{\rm in}-E_{\rm out}-E_{\rm lateral}-E_{\rm dep}
+ -E_{\rm untracked}|}{E_{\rm in}}.                          \tag{127}
+\end{equation}
+角域边界质量、PCG 平均迭代数、输运子循环次数、各 CUDA 阶段时间和 H2D/D2H 时间
+也应写入运行报告。只有在 $\epsilon_{\rm metric}$ 足够小且剂量指标与完整度量路径一致时，
+才可把 DST 快速路径作为完整方程的近似替代。
+
+\subsection*{13.4 面向初学者的最小验证路线}
+
+不建议一开始就打开全部物理项和最大 GPU 网格。下面的顺序能把错误定位到较小范围：
+\begin{enumerate}
+\item \textbf{只做能量平移：} 令 $T=0$、角扩散和横向速度为零，输入一个高能组，检查
+能量是否只向低能组移动，并与一维 CPU 参考解比较。
+\item \textbf{只做横向平移：} 令 $S=T=\sigma_{c,t}=0$，给一个高斯或方形横向分布，
+检查它是否按 $(u,v)$ 平移；先用一阶上风，再打开 MUSCL--Heun。
+\item \textbf{只做角扩散：} 固定一个能量和位置，比较完整 PCG 与小角 DST；先验证
+九点模板的对称性、残差下降和网格收敛，再接入 Strang 分裂。
+\item \textbf{加入散射源：} 使用一个已归一化的简单 $K^E,K^\Omega$，检查源总量、主/次
+粒子能量闭合和端点中心化的二阶收敛。
+\item \textbf{最后才算剂量：} 先确认粒子状态本身正确，再打开五种计分方式和式 (122)--(123)，否则
+剂量错误会掩盖输运或能量离散错误。
+\end{enumerate}
+
+常见症状也有相对固定的排查顺序：结果出现高能增长，先查能量上风和式 (29)；结果随
+$\Delta x$ 减小却不收敛，先查 CFL 子循环和 Strang 顺序；PCG 不收敛，先查 $D_G$ 的
+单元混合项是否由同一个局部矩阵成对装配、边界消元是否保持对称；总能量凭空增加，
+先查散射核归一化和 $q$ 权重。
+
+\section*{14. 推荐实施顺序}
+
+\begin{enumerate}
+\item 先实现式 (28)--(56) 的 CPU 参考和 GPU lane/block-Thomas，验证两个 DG 模态。
+\item 加入式 (73)--(76) 的显式输运，使用两个 ping-pong kernel。
+\item 实现式 (78)--(91) 的角矩阵无关 PCG；用小角 DST 作独立参考。
+\item 实现式 (61)--(65) 的端点中心灾变源，并按式 (17)--(21)组织主/次粒子 event。
+\item 让剂量 kernel 对主、次粒子分别复用 CN 中停止本领、能量涨落、灾变总损失
+三个原方程项的 DG 输出，再把两种粒子的未归一化结果相加，实现式 (111)、五种计分方式及式 (122)--(123)；
+第一种正式材料剂量不直接积分灾变散射三重积分源，第三、第四种只作为对照诊断。
+\item 完成 full-memory 小网格验证后，再加入式 (107)--(109) 的流式模式。
+\item 最后再做 source tile、PCG shared-memory、factor cache 和多 stream 性能优化。
+\end{enumerate}
+
+\section*{15. 与原论文方程的差异}
+
+本报告的完整方程与论文 $2504.00340v1$ 的式 (8) 不是同一个连续模型。
+论文采用 Fermi--Eyges 小角近似；本报告保留题图原方程的完整角度结构。两者在小角条件下
+可以对应，但一般角度范围内必须分别离散和验证。
+
+\subsection*{15.1 连续方程中的角度系数}
+
+论文的角度扩散项是常系数形式
+\begin{equation*}
+ \frac{\rho\sigma_{tr}}2
+ \left(\partial_u^2+\partial_v^2\right)\psi.
+\end{equation*}
+它假设 $|u|,|v|\ll1$，因而使用 $q\simeq1$、$G\simeq I$。本报告保留
+\begin{equation*}
+ \frac{\rho\sigma_{tr}}2q^{3/2}
+ \nabla_{(u,v)}\cdot\left[G\nabla_{(u,v)}(\sqrt q\,\psi)\right],
+ \qquad
+ q=1+u^2+v^2,
+\end{equation*}
+其中 $G^{12}=uv/\sqrt q$ 会产生 $u,v$ 方向的混合扩散，角度系数也不再是常数。
+
+本报告在式 (111) 中省略了波浪号，实际使用的是由原始角向密度缩放得到的
+$\widetilde\psi=\mu f=q^{-1/2}f$。能量、碰撞和源项保留原方程中已经写明的系数，例如
+\begin{equation*}
+ \rho\sqrt q\,\partial_E(S\psi),
+ \qquad
+ \frac{\rho\sqrt q}{2}\partial_E^2(T\psi),
+ \qquad
+ -\sigma_{c,t}\sqrt q\,\psi,
+\end{equation*}
+灾变源还包含原方程明确给出的输入角点因子 $q^{-1}$。对物理剂量或 IDD 的角积分，
+还必须乘式 (111f) 给出的 $\mathcal J_\Omega=q^{-3/2}$；它来自
+$d\Omega=q^{-3/2}du\,dv$，不是方程右端系数的一部分。
+
+\subsection*{15.2 离散算法的差异}
+
+两种方法都可以使用
+\begin{equation*}
+ E_{\Delta x/2}\,T_{\Delta x/2}\,A_{\Delta x}
+ T_{\Delta x/2}\,E_{\Delta x/2}
+\end{equation*}
+的 Strang 排列，能量方向也都采用 $P^1$-DG、SIPG 和 Crank--Nicolson 思路。但具体子算子不同：
+\begin{center}
+\begin{tabularx}{\textwidth}{>{\bfseries}p{2.8cm}XX}
+\toprule
+环节 & 论文小角模型 & 本报告完整模型\\
+\midrule
+能量 & $P^1$-DG、CN、SIPG & 同样的 DG/CN/SIPG，但局部系数含 $q$ 权重\\
+横向输运 & 可采用隐式 CN & 采用显式 MUSCL--Heun，必须满足 CFL，必要时子循环\\
+角度扩散 & 常系数 Laplace，可用 DST 对角化 & 完整 $G$ 张量对称 $Q^1$ 九点弱式，CN 后用 PCG\\
+混合导数 & 没有 $uv$ 混合项 & $G^{12}$ 使 $u,v$ 方向耦合，不可一般性地分离\\
+灾变源 & 源迭代，算例常保留一次散射 & 主/次粒子状态，能量半步使用端点中心源\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection*{15.3 角度计算和适用范围}
+
+在明确接受小角近似时，完整角扩散可退化为
+\begin{equation*}
+ \partial_x\psi=D_g(\partial_{uu}\psi+\partial_{vv}\psi),
+ \qquad D_g=\frac{\rho\sigma_{tr,g}}2,
+\end{equation*}
+此时零边界下可以使用 DST 和 CN 的谱因子。该快速路径只求解小角近似方程，不能替代含完整
+$q$、$G^{12}$ 和混合导数的角度算子。完整模型必须使用式 (78)--(91) 的对称九点弱式离散、
+加权 SPD 系统和 PCG，并分别检查离散对称负定性、边界耗散、残差和网格收敛。
+
+因此，当前算法的关系可以概括为
+\begin{equation*}
+ \boxed{\text{论文方程}=\text{题图完整方程在 }q\simeq1,\ G\simeq I\text{ 下的小角近似}.}
+\end{equation*}
+保留论文的 Strang 框架并不意味着可以直接复用论文的 DST 角度求解器或忽略原方程系数；
+这些部分必须随连续模型的选择一起改变。
+
+\section*{参考资料}
+
+\begin{enumerate}
+\item X. Zhang, X. Bai, M. Tang,
+\emph{A deterministic solver for the linear Boltzmann model of a single mono-directional proton beam},
+arXiv:2504.00340v1, 2025.
+\item \emph{代码中 Strang Splitting 离散公式整理},
+\path{/home/xj/BFPn_GPU_Solver/results/transport_formula/transport_formula_text_fonts.pdf}.
+\item 现有 CUDA 实现：
+\texttt{energy\_solver.cu}、\texttt{spatial\_transport.cu}、
+\texttt{angle\_diffusion.cu} 与 \texttt{bfpm\_solver.cu}.
+\end{enumerate}
+
+\end{document}

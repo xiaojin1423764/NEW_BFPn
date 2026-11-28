@@ -1,0 +1,646 @@
+\documentclass[11pt,a4paper,fontset=fandol]{ctexart}
+\usepackage[margin=2.0cm]{geometry}
+\usepackage{amsmath,amssymb,bm,mathtools}
+\usepackage{booktabs,array,tabularx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{listings}
+\usepackage{microtype}
+
+\hypersetup{
+  unicode=true,pdfencoding=auto,colorlinks=true,linkcolor=blue,urlcolor=blue,
+  pdftitle={Energy Transport Angle 三步 GPU 并行算法}
+}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45em}
+\tracinglostchars=0
+\hbadness=10000
+\hfuzz=100pt
+\newcommand{\dd}{\,\mathrm d}
+\newcommand{\vct}[1]{\bm{#1}}
+\newcommand{\jump}[1]{[\![#1]\!]}
+\newcommand{\avg}[1]{\{\!\{#1\}\!\}}
+\newcommand{\q}{q}
+\newcommand{\f}{\widetilde\psi}
+\newcommand{\R}{\mathbb R}
+\lstset{basicstyle=\ttfamily\small,frame=single,breaklines=true,
+  columns=fullflexible,showstringspaces=false}
+
+\title{Energy--Transport--Angle 三步的\\
+具体离散公式、计算原理与 GPU 实现}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{1. 三步分裂的定义}
+
+深度 $x$ 是 marching 变量。把题图方程中与 $x$ 无关的算子分成
+\begin{equation}
+ \partial_x U=(L_E+L_{\rm tr}+L_\Omega)U+Q,             \tag{1}
+\end{equation}
+其中 $U$ 可以是主质子或二次质子的一个 DG 能量模态向量，$Q$ 只在二次质子方程中出现。
+对一个完整深度步 $\Delta x$，令 $h=\Delta x/2$，使用
+\begin{equation}
+ \boxed{
+ U^{n+1}
+ =
+ E_h\,T_h\,A_{\Delta x}\,T_h\,E_h\,U^n
+ }.                                                       \tag{2}
+\end{equation}
+具体顺序是
+\begin{equation}
+ \texttt{energy half}
+\longrightarrow
+ \texttt{transport half}
+\longrightarrow
+ \texttt{angle full}
+\longrightarrow
+ \texttt{transport half}
+\longrightarrow
+ \texttt{energy half}.                                    \tag{3}
+\end{equation}
+
+Energy、Transport、Angle 三步分别处理不同物理机制：
+\begin{center}
+\begin{tabularx}{0.96\textwidth}{>{\bfseries}lXX}
+\toprule
+子步 & 连续子问题 & 当前 GPU 离散\\
+\midrule
+Energy $E_h$ &
+能量慢化、能量涨落、灾变损失和二次源 &
+$P^1$-DG + SIPG，CN，$2\times2$ block Thomas\\
+Transport $T_h$ &
+$u\partial_yU+v\partial_zU$ &
+MUSCL 空间重构 + 显式 Heun predictor--corrector\\
+Angle $A_{\Delta x}$ &
+投影角度扩散 &
+完整度量：对称 $Q^1$ 九点弱式 + 加权 PCG--CN；\\
+& & 小角近似：separable real DST--CN\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+三个子步都在每个 $(y,z)$ 空间单元、角点 $(u_i,v_j)$ 和能量组 $g$ 上运行。
+Energy 需要在一个 lane 内顺序扫过所有能量组；Transport 和 Angle 在能量组之间独立，
+因此可以按能量分块并行。
+
+\section*{2. 统一记号与 GPU 数据布局}
+
+定义投影角度的度量因子
+\begin{equation}
+ \q_{ij}=1+u_i^2+v_j^2,\qquad
+ \vct G(u,v)=\frac1{\sqrt\q}
+ \begin{pmatrix}1+u^2&uv\\uv&1+v^2\end{pmatrix}.       \tag{4}
+\end{equation}
+题图方程中的能量系数为 $\rho\sqrt\q$，灾变损失为
+$\sigma_{c,t}\sqrt\q$。因此在固定角点时使用
+\begin{equation}
+ c_{ij}=\rho\sqrt{\q_{ij}},\qquad
+ \ell_{g,ij}=\sigma_{c,t,g}\sqrt{\q_{ij}}.                 \tag{5}
+\end{equation}
+
+能量组和角点编号为
+\begin{equation}
+ g=0,\ldots,G-1,\qquad
+ \texttt{angle}=jN_u+i,\qquad
+ \texttt{yz}=rN_y+p.                                      \tag{6}
+\end{equation}
+推荐状态布局为
+\begin{equation}
+ \texttt{U[species][mode][g][yz][angle]},                  \tag{7}
+\end{equation}
+并定义
+\begin{equation}
+ \texttt{lane}=\texttt{yz}\,N_uN_v+\texttt{angle}.          \tag{8}
+\end{equation}
+于是固定能量组时相邻 CUDA threads 沿 lane 连续，固定 $(y,z,g)$ 时角平面连续。
+两个 DG 模态可用 SoA 的 \texttt{F}、\texttt{f\_F} 保存，也可以在 Energy kernel 中
+按 \texttt{double2} 成对加载。
+
+\section*{3. Energy：能量 DG/CN 子步}
+
+\subsection*{3.1 连续子问题}
+
+固定 $(y,z,u_i,v_j)$，Energy 子步保留
+\begin{equation}
+ \partial_x f
+ =
+ c_{ij}\partial_E(Sf)
+ +\frac{c_{ij}}2\partial_E^2(Tf)
+ -\ell_{g,ij}f+Q.                                         \tag{9}
+\end{equation}
+能量涨落拆为
+\begin{equation}
+ \frac{c_{ij}}2\partial_E^2(Tf)
+ =
+ \frac{c_{ij}}2\partial_E(T\partial_Ef)
+ +\frac{c_{ij}}2\partial_E(T_Ef).                          \tag{10}
+\end{equation}
+第一项用 SIPG，第二项是能量方向的漂移项。
+
+\textbf{计算原理：}阻止本领使质子分布沿能量轴从高能单向移向低能；涨落项又会在相邻能量组
+之间产生双向扩散。$P^1$-DG 允许窄入射能谱在组界面不连续，并用上风迹保证慢化方向正确；
+SIPG 把二阶涨落写成只耦合 $g-1,g,g+1$ 的局部算子；CN 消除该扩散项带来的显式刚性。
+因此最终不是六维全局隐式系统，而是大量彼此独立的 $2\times2$ 块三对角能量线。
+
+\subsection*{3.2 $P^1$-DG 表示}
+
+能量组为
+\begin{equation}
+ K_g=(E_{g-\frac12},E_{g+\frac12}),\qquad
+ \Delta E_g=E_{g+\frac12}-E_{g-\frac12}.                   \tag{11}
+\end{equation}
+组内展开
+\begin{equation}
+ f_h(E)=U_g^1\phi_g^1(E)+U_g^2\phi_g^2(E),\qquad
+ \phi_g^1=1,\qquad
+ \phi_g^2=\frac{2(E-E_g)}{\Delta E_g}.                     \tag{12}
+\end{equation}
+端点迹和质量矩阵为
+\begin{align}
+ f_g^-&=U_g^1-U_g^2,\qquad f_g^+=U_g^1+U_g^2,              \tag{13}\\
+ M_g&=\begin{pmatrix}\Delta E_g&0\\0&\Delta E_g/3\end{pmatrix}. \tag{14}
+\end{align}
+
+\subsection*{3.3 阻止本领和灾变损失}
+
+质子能量向低能方向移动，因此 $E_{g+1/2}$ 的上风值来自高能组 $g+1$：
+\begin{equation}
+ \widehat{Sf}_{g+\frac12}
+ =S_{g+\frac12}(U_{g+1}^1-U_{g+1}^2).                     \tag{15}
+\end{equation}
+以 $\phi_g^1,\phi_g^2$ 测试，得到
+\begin{align}
+ (L_{S,c}U)_g^1={}&
+ \frac{c_{ij}S_{g+\frac12}}{\Delta E_g}
+ (U_{g+1}^1-U_{g+1}^2)
+ -\frac{c_{ij}S_{g-\frac12}}{\Delta E_g}
+ (U_g^1-U_g^2)-\ell_{g,ij}U_g^1,                            \tag{16}\\
+ (L_{S,c}U)_g^2={}&
+ \frac{3c_{ij}S_{g+\frac12}}{\Delta E_g}
+ (U_{g+1}^1-U_{g+1}^2)
+ +\frac{3c_{ij}S_{g-\frac12}}{\Delta E_g}
+ (U_g^1-U_g^2)\notag\\
+&-\frac{3c_{ij}(S_{g+\frac12}+S_{g-\frac12})}{\Delta E_g}U_g^1
+ -\frac{c_{ij}(S_{g+\frac12}-S_{g-\frac12})}{\Delta E_g}U_g^2
+ -\ell_{g,ij}U_g^2.                                        \tag{17}
+\end{align}
+式 (17) 中低能面项为正号，因为 $\phi_g^2(E_{g-\frac12})=-1$。
+能量上界使用零入流；能量下界按照截断约定使用齐次 exterior trace 或零涨落通量。
+
+\subsection*{3.4 SIPG 涨落项}
+
+在相邻组界面定义
+\begin{equation}
+ \jump f=f^- -f^+,\qquad
+ \avg{T\partial_Ef}
+ =\frac{(T\partial_Ef)^-+(T\partial_Ef)^+}{2}.              \tag{18}
+\end{equation}
+均匀 $\Delta E$ 时，令
+\begin{align}
+ J_g^-&=U_{g-1}^1+U_{g-1}^2-U_g^1+U_g^2,\\
+ J_g^+&=U_g^1+U_g^2-U_{g+1}^1+U_{g+1}^2,                  \tag{19}\\
+ G_g^-&=\frac{T_{g-\frac12}}{\Delta E}(U_{g-1}^2+U_g^2),\\
+ G_g^+&=\frac{T_{g+\frac12}}{\Delta E}(U_g^2+U_{g+1}^2).
+                                                                  \tag{20}
+\end{align}
+线性基函数对应 penalty $\alpha=2$。一种与现有实现相同的 SIPG 残量为
+\begin{align}
+ Q_{1,g}&=\frac{G_g^+-G_g^-}{\Delta E}
+ -\frac{2(J_g^+-J_g^-)}{\Delta E},                          \tag{21}\\
+ Q_{2,g}&=\frac{3(G_g^++G_g^-)}{\Delta E}
+ +\frac{3(T_{g+\frac12}J_g^++T_{g-\frac12}J_g^-)}{(\Delta E)^2}
+ -\frac{12\bar T_gU_g^2}{(\Delta E)^2}
+ -\frac{6(J_g^++J_g^-)}{\Delta E},                         \tag{22}\\
+ \bar T_g&=\frac12(T_{g-\frac12}+T_{g+\frac12}).             \tag{23}
+\end{align}
+若 penalty 采用 $T$ 加权形式，将式 (21)--(22) 的最后项改成
+\begin{equation}
+ -\frac{2(T_{g+\frac12}J_g^+-T_{g-\frac12}J_g^-)}{(\Delta E)^2},
+ \qquad
+ -\frac{6(T_{g+\frac12}J_g^++T_{g-\frac12}J_g^-)}{(\Delta E)^2}. \tag{24}
+\end{equation}
+
+把 $T_E$ 漂移项和 SIPG 合并，涨落部分为
+\begin{align}
+ (L_TU)_g^1={}&
+ \frac{c_{ij}(T_{g+1}-T_g)}{2(\Delta E)^2}(U_{g+1}^1-U_{g+1}^2)
+ -\frac{c_{ij}(T_g-T_{g-1})}{2(\Delta E)^2}(U_g^1-U_g^2)
+ +\frac{c_{ij}}2Q_{1,g},                                    \tag{25}\\
+ (L_TU)_g^2={}&
+ \frac{3c_{ij}(T_{g+1}-T_g)}{2(\Delta E)^2}(U_{g+1}^1-U_{g+1}^2)
+ +\frac{3c_{ij}(T_g-T_{g-1})}{2(\Delta E)^2}(U_g^1-U_g^2)\notag\\
+&-\frac{3c_{ij}(T_{g+1}-T_{g-1})}{2(\Delta E)^2}U_g^1
+ +\frac{c_{ij}}2Q_{2,g}.                                    \tag{26}
+\end{align}
+
+\subsection*{3.5 块三对角 CN}
+
+定义 $\vct U_g=(U_g^1,U_g^2)^T$，完整 Energy 算子写成
+\begin{equation}
+ (L_E\vct U)_g
+ =A_g\vct U_{g-1}+B_g\vct U_g+C_g\vct U_{g+1}.              \tag{27}
+\end{equation}
+其中 $A_g,B_g,C_g$ 是 $2\times2$ 块。对长度 $h$ 的 Energy 子步，CN 为
+\begin{equation}
+ \left(I-\frac h2L_E\right)\vct U^+
+ =
+ \left(I+\frac h2L_E\right)\vct U^-+h\vct Q.                \tag{28}
+\end{equation}
+令
+\begin{align}
+ \mathbb A_g&=-\frac h2A_g,&
+ \mathbb B_g&=I-\frac h2B_g,&
+ \mathbb C_g&=-\frac h2C_g,                                 \tag{29}\\
+ \vct d_g&=\vct U_g^-+\frac h2
+ (A_g\vct U_{g-1}^-+B_g\vct U_g^-+C_g\vct U_{g+1}^-)
+ +h\vct Q_g.                                                \tag{30}
+\end{align}
+新值满足
+\begin{equation}
+ \mathbb A_g\vct U_{g-1}^+
+ +\mathbb B_g\vct U_g^+
+ +\mathbb C_g\vct U_{g+1}^+=\vct d_g.                       \tag{31}
+\end{equation}
+
+对式 (31) 做 block Thomas。前消元和回代为
+\begin{align}
+ \widetilde B_0&=\mathbb B_0,\qquad
+ \widetilde d_0=\vct d_0,                                   \tag{32}\\
+ M_g&=\mathbb A_g\widetilde B_{g-1}^{-1},\qquad
+ \widetilde B_g=\mathbb B_g-M_g\mathbb C_{g-1},              \tag{33}\\
+ \widetilde d_g&=\vct d_g-M_g\widetilde d_{g-1},             \tag{34}\\
+ \vct U_{G-1}^+&=\widetilde B_{G-1}^{-1}\widetilde d_{G-1},  \tag{35}\\
+ \vct U_g^+&=\widetilde B_g^{-1}
+ (\widetilde d_g-\mathbb C_g\vct U_{g+1}^+),
+ \quad g=G-2,\ldots,0.                                     \tag{36}
+\end{align}
+因 $A_g,B_g,C_g$ 只依赖材料、角点、$\Delta E$ 和 $h$，可预计算
+$\widetilde B_g^{-1}$ 与 $\widetilde B_g^{-1}\mathbb C_g$，在所有 $(y,z)$ lane 复用。
+
+\subsection*{3.6 Energy 的 GPU 计算步骤}
+
+\begin{enumerate}
+\item 线程固定一个 lane $(y,z,u_i,v_j)$，在寄存器中读取 $U_{g-1},U_g,U_{g+1}$。
+\item 用式 (16)--(26) 计算局部算子；边界组使用 halo/exterior trace。
+\item 用式 (30) 形成右端 $\vct d_g$；二次粒子增加中心化源 $\vct Q_g$。
+\item 按 $g=0,\ldots,G-1$ 前扫，再按 $g=G-1,\ldots,0$ 回代。
+\item 只交换输入/输出指针，不做全状态 device-to-device 复制。
+\end{enumerate}
+
+\begin{equation}
+ \texttt{state[g][lane][mode]}
+\quad\Longrightarrow\quad
+ \text{one CUDA thread = one }(y,z,u,v)\text{ lane}.        \tag{37}
+\end{equation}
+当 $T$ 涨落项关闭时矩阵退化为能量方向上风的块上三角系统，可简化为高能到低能扫描；
+开启 SIPG 后必须保留双侧耦合。
+
+\section*{4. Transport：MUSCL--Heun 横向输运子步}
+
+\subsection*{4.1 连续方程和有限体积通量}
+
+固定能量组 $g$、DG 模态 $\ell$ 和角点 $(u_i,v_j)$，输运方程为
+\begin{equation}
+ \partial_xU+u_i\partial_yU+v_j\partial_zU=0.              \tag{38}
+\end{equation}
+它的特征线满足
+\begin{equation*}
+ y(x+h)=y(x)+u_i h,\qquad z(x+h)=z(x)+v_j h,
+\end{equation*}
+所以信息只从上风方向进入当前单元。MUSCL 用受限线性重构获得空间二阶精度，限制器在陡梯度处
+退化为单调的一阶上风格式；Heun 对半离散输运算子作二阶显式积分。整个步骤只含规则邻域访问，
+不产生跨 $YZ$ 平面的线性系统。
+
+在 $y$ 面定义斜率。论文使用的 limiter 可写成
+\begin{align}
+ \theta^y_{p,r}
+ &=\frac{U_{p,r}-U_{p-1,r}}{U_{p+1,r}-U_{p,r}},              \tag{39}\\
+ \eta(\theta)
+ &=\max\{0,\min(2\theta,1),\min(\theta,2)\},                 \tag{40}\\
+ \delta^y_{p,r}
+ &=\eta(\theta^y_{p,r})(U_{p+1,r}-U_{p,r}).                  \tag{41}
+\end{align}
+分母小于 $\varepsilon$ 时取 $\delta^y=0$；$z$ 方向完全类似。
+界面两侧重构值为
+\begin{equation}
+ U^L_{p+\frac12,r}=U_{p,r}+\frac12\delta^y_{p,r},\qquad
+ U^R_{p+\frac12,r}=U_{p+1,r}-\frac12\delta^y_{p+1,r}.        \tag{42}
+\end{equation}
+上风通量为
+\begin{equation}
+ F^y_{p+\frac12,r}
+ =u_i^+U^L_{p+\frac12,r}-u_i^-U^R_{p+\frac12,r},\qquad
+ u_i^+=\max(u_i,0),\quad u_i^-=\max(-u_i,0).                 \tag{43}
+\end{equation}
+离散输运算子为
+\begin{equation}
+ L_{\rm tr}(U_{p,r})
+ =
+ \frac{F^y_{p+\frac12,r}-F^y_{p-\frac12,r}}{\Delta y}
+ +\frac{F^z_{p,r+\frac12}-F^z_{p,r-\frac12}}{\Delta z}.     \tag{44}
+\end{equation}
+这一步只使用 $YZ$ 邻居，不会访问相邻能量组或相邻角点。
+
+\subsection*{4.2 显式 predictor--corrector}
+
+输运半步长度为 $h=\Delta x/2$。先 predictor：
+\begin{equation}
+ U^*=U^n-hL_{\rm tr}(U^n),                                  \tag{45}
+\end{equation}
+再 corrector：
+\begin{equation}
+ U^{n+1}
+ =
+ U^n-\frac h2
+ \left[L_{\rm tr}(U^n)+L_{\rm tr}(U^*)\right].              \tag{46}
+\end{equation}
+式 (45)--(46) 是二阶 Heun/RK2。它与论文中给出的 MUSCL 空间通量相同，
+但没有求解论文 Remark 3 中的隐式 CN 输运系统。
+
+稳定性由 CFL 条件控制：
+\begin{equation}
+ h\left(\frac{|u_i|}{\Delta y}+\frac{|v_j|}{\Delta z}\right)
+ \le C_{\rm CFL},\qquad C_{\rm CFL}\lesssim1.               \tag{47}
+\end{equation}
+若不满足，半步继续细分为
+\begin{equation}
+ N_{\rm sub}
+ =
+ \left\lceil
+ \frac{h(|u|_{\max}/\Delta y+|v|_{\max}/\Delta z)}
+ {C_{\rm CFL}}
+ \right\rceil,\qquad
+ h_{\rm sub}=h/N_{\rm sub}.                                \tag{48}
+\end{equation}
+
+\subsection*{4.3 Transport 的 GPU 计算步骤}
+
+\begin{enumerate}
+\item 一个 CUDA thread 固定 $(g,\ell,u_i,v_j,y_p,z_r)$。
+\item 读取 $U_{p-1,r},U_{p,r},U_{p+1,r}$ 和 $U_{p,r-1},U_{p,r},U_{p,r+1}$。
+\item 计算式 (39)--(44) 的 $y,z$ 通量和散度。
+\item predictor kernel 写入 ping-pong 缓冲 $U^*$。
+\item corrector kernel 同时读取旧值和 $U^*$，写回新缓冲。
+\item 对第二个 DG 模态重复同样 stencil，或在同一线程以 \texttt{double2} 成对运算。
+\end{enumerate}
+
+边界条件按入流/出流处理：$u_i>0$ 时 $y_{\min}$、$u_i<0$ 时 $y_{\max}$ 为入流侧；
+$v_j$ 对 $z$ 方向同理，入流迹置零，出流迹取内部重构值。
+相邻能量组和角点之间没有依赖，因此对 $g$、$(i,j)$ 和粒子 species 完全并行。
+
+\section*{5. Angle：完整投影角扩散子步}
+
+\subsection*{5.1 连续角扩散}
+
+对固定 $(x,y,z,E)$，题图角扩散为
+\begin{equation}
+ \partial_xU
+ =
+ \frac{\rho\sigma_{tr,g}}2\q^{3/2}
+ \nabla_{u,v}\cdot\left[
+ \vct G\nabla_{u,v}(\sqrt\q\,U)
+ \right].                                                   \tag{49}
+\end{equation}
+令
+\begin{equation}
+ \chi=\sqrt\q\,U.                                           \tag{50}
+\end{equation}
+由于 $q$ 与深度无关，得到
+\begin{equation}
+ \q^{-2}\partial_x\chi
+ =
+ \frac{\rho\sigma_{tr,g}}2
+ \nabla_{u,v}\cdot(\vct G\nabla_{u,v}\chi).                 \tag{51}
+\end{equation}
+
+\textbf{计算原理：}角散射在 $(u,v)$ 空间中是带度量的扩散过程。直接离散 $U$ 会把外部
+$q^{3/2}$、内部 $\sqrt q$ 和混合导数揉成一个看似非对称矩阵；变量变换
+$\chi=\sqrt q\,U$ 后，核心算子成为守恒形式 $\nabla\cdot(G\nabla\chi)$。
+再以 $q^{-2}$ 作为质量权重，CN 左矩阵变为对称正定，因此可用 PCG，而无需存储或分解每个
+角平面的稀疏矩阵。
+
+\subsection*{5.2 对称 $Q^1$ 九点弱式}
+
+角边界使用 $\chi=0$，即 $\chi,\varphi\in H_0^1(\mathcal U)$。从同一个对称双线性型出发：
+\begin{equation}
+ -\int_{\mathcal U}\varphi D_G\chi\,\dd u\dd v
+ =\int_{\mathcal U}(\nabla\varphi)^T\vct G\nabla\chi\,\dd u\dd v. \tag{52}
+\end{equation}
+每个矩形角单元采用双线性 $Q^1$ 基函数。参考单元 $[-1,1]^2$ 上取
+\begin{equation}
+ \widehat N_a(\xi,\eta)=\frac{(1+s_a\xi)(1+t_a\eta)}4,
+ \quad(s_a,t_a)\in\{(-1,-1),(1,-1),(-1,1),(1,1)\}.          \tag{53}
+\end{equation}
+局部刚度矩阵使用 $2\times2$ Gauss--Legendre 求积：
+\begin{equation}
+ (K_K)_{ab}=|J_K|\sum_{m=1}^4\widehat\omega_m
+ \left[J_K^{-T}\widehat\nabla\widehat N_a(\widehat{\vct w}_m)\right]^T
+ \vct G(F_K(\widehat{\vct w}_m))
+ \left[J_K^{-T}\widehat\nabla\widehat N_b(\widehat{\vct w}_m)\right]. \tag{54}
+\end{equation}
+同一个 $K_K$ 同时包含 $G^{11},G^{12},G^{22}$，因此混合项天然互为离散伴随。将局部矩阵
+装配为 $K_G$，在完整节点空间作行和质量集块后再消去零边界自由度：
+\begin{equation}
+ M_L=\Delta u\Delta v I,\qquad D_G=-M_L^{-1}K_G.             \tag{55}
+\end{equation}
+于是
+\begin{equation}
+ K_G=K_G^T>0,\qquad D_G=D_G^T<0,\qquad
+ -\vct z^TM_LD_G\vct z=\vct z^TK_G\vct z>0\quad(\vct z\ne0). \tag{56}
+\end{equation}
+每个内点最多与八个邻点耦合，仍是二阶九点模板。不得分别在两组面上点采样
+$G^{12}$ 后拼接，也不得对所得矩阵作事后对称化。
+
+\subsection*{5.3 CN 和加权 SPD 系统}
+
+对长度 $\Delta x$ 的 Angle 子步使用 CN：
+\begin{equation}
+ \q^{-2}\frac{\chi^{n+1}-\chi^n}{\Delta x}
+ =
+ \frac{\rho\sigma_{tr,g}}4
+ \left[D_G\chi^{n+1}+D_G\chi^n\right].                    \tag{57}
+\end{equation}
+令
+\begin{equation}
+ W_{ij}=\q_{ij}^{-2},\qquad
+ \kappa_g=\frac{\Delta x\,\rho\sigma_{tr,g}}4.              \tag{58}
+\end{equation}
+则实现的线性系统为
+\begin{equation}
+ \left(W-\kappa_gD_G\right)\chi^{n+1}
+ =
+ \left(W+\kappa_gD_G\right)\chi^n.                          \tag{59}
+\end{equation}
+$D_G$ 为对称负定矩阵，故左矩阵为对称正定矩阵。
+
+\subsection*{5.4 matrix-free PCG}
+
+不显式组装 $N_uN_v\times N_uN_v$ 矩阵。令
+\begin{equation}
+ A=W-\kappa_gD_G,\qquad b=(W+\kappa_gD_G)\chi^n.             \tag{60}
+\end{equation}
+从 $x_0=\chi^n$ 开始：
+\begin{align}
+ r_0&=b-Ax_0,\qquad z_0=P^{-1}r_0,\qquad p_0=z_0,             \tag{61}\\
+ \alpha_k&=\frac{r_k^Tz_k}{p_k^TAp_k},\qquad
+ x_{k+1}=x_k+\alpha_kp_k,                                    \tag{62}\\
+ r_{k+1}&=r_k-\alpha_kAp_k,\qquad
+ z_{k+1}=P^{-1}r_{k+1},                                      \tag{63}\\
+ \beta_k&=\frac{r_{k+1}^Tz_{k+1}}{r_k^Tz_k},\qquad
+ p_{k+1}=z_{k+1}+\beta_kp_k.                                 \tag{64}
+\end{align}
+最简单的预条件器是加权 Jacobi：
+\begin{equation}
+ (P^{-1}r)_{ij}=\frac{r_{ij}}{A_{ij,ij}}.                    \tag{65}
+\end{equation}
+停止条件为
+\begin{equation}
+ \frac{\|r_k\|_2}{\|b\|_2}<\varepsilon_{\rm PCG},
+ \qquad \varepsilon_{\rm PCG}=10^{-8}\sim10^{-10}.           \tag{66}
+\end{equation}
+
+\subsection*{5.5 Angle 的 GPU 计算步骤}
+
+一个 batch 固定 $(\text{species},g,\ell,y,z)$，对应一个 $N_u\times N_v$ 角平面。
+GPU kernel 组织如下：
+
+\begin{enumerate}
+\item 预计算并常驻 $\q,W,G^{11},G^{12},G^{22}$ 的面值。
+\item 每个线程负责一个角点，将 $\chi,r,p,z$ 放入 shared memory。
+\item matrix-free stencil kernel 用式 (52)--(56) 计算 $D_G\chi$。
+\item reduction kernel 计算式 (61)--(64) 中的点积。
+\item 所有 batch 使用统一最大迭代数；收敛平面用 mask 保持 kernel 规整。
+\item 收敛后写回 $U=\chi/\sqrt\q$。
+\end{enumerate}
+
+对于角平面小于一个 block 的情况，一个 block 处理一个平面最有效；大角平面可使用
+cooperative groups 或多个 block 的全局归约。几何 stencil 对所有能群相同，只有 $\kappa_g$
+变化，因此可按材料和能量组批量调度。
+
+\section*{6. 小角 Angle 的 DST 快速实现}
+
+如果明确接受
+\begin{equation}
+ |u|,|v|\ll1,\qquad \q\simeq1,\qquad \vct G\simeq I,         \tag{67}
+\end{equation}
+式 (49) 退化为论文使用的
+\begin{equation}
+ \partial_xU=D_g(\partial_{uu}U+\partial_{vv}U),\qquad
+ D_g=\frac{\rho\sigma_{tr,g}}2.                             \tag{68}
+\end{equation}
+零边界离散正弦模态和正特征值为
+\begin{align}
+ S^u_{\mu,a}&=\sin\frac{\pi(\mu+1)(a+1)}{N_u+1},&
+ \lambda_\mu^u&=\frac{2-2\cos[\pi(\mu+1)/(N_u+1)]}{\Delta u^2}, \tag{69}\\
+ S^v_{\nu,b}&=\sin\frac{\pi(\nu+1)(b+1)}{N_v+1},&
+ \lambda_\nu^v&=\frac{2-2\cos[\pi(\nu+1)/(N_v+1)]}{\Delta v^2}. \tag{70}
+\end{align}
+CN 因子为
+\begin{equation}
+ r_{g,\mu,\nu}
+ =
+ \frac{2/\Delta x-D_g(\lambda_\mu^u+\lambda_\nu^v)}
+ {2/\Delta x+D_g(\lambda_\mu^u+\lambda_\nu^v)}.             \tag{71}
+\end{equation}
+令 $\Psi\in\R^{N_v\times N_u}$ 为一个角平面：
+\begin{align}
+ Y&=\Psi(S^u)^T,                                             \tag{72}\\
+ Z&=R_g\odot(\alpha S^vY),\qquad
+ \alpha=\frac4{(N_u+1)(N_v+1)},                             \tag{73}\\
+ W&=(S^v)^TZ,                                                \tag{74}\\
+ \Psi^{n+1}&=WS^u.                                          \tag{75}
+\end{align}
+四个 kernel 分别是 forward-$u$、forward-$v$+CN factor、inverse-$v$、inverse-$u$。
+该方法只求解式 (68)，不能直接替代完整度量式 (49)。
+
+\section*{7. 一个完整深度步的 GPU 伪代码}
+
+主粒子不带源，二次粒子使用主粒子两个端点的中心源：
+\begin{lstlisting}[language={},caption={Energy--Transport--Angle 深度步}]
+h = dx / 2
+
+# 1. first energy half-step
+Up_old = pointer/state checkpoint
+Up = energy_block_thomas_CN(Up, source=0, h)
+Qmid = 0.5 * (cat_source(Up_old) + cat_source(Up))
+Us = energy_block_thomas_CN(Us, source=Qmid, h)
+
+# 2. transport half-step, species in separate CUDA streams
+for species U in {Up, Us}:
+    Ustar = MUSCL_predict(U, h)
+    U = MUSCL_correct(U, Ustar, h)
+
+# 3. angle full-step
+for species U in {Up, Us}:
+    if exact_metric:
+        U = metric_angle_CN_PCG(U, dx)
+    else:
+        U = separable_real_DST_CN(U, dx)
+
+# 4. second transport half-step
+for species U in {Up, Us}:
+    Ustar = MUSCL_predict(U, h)
+    U = MUSCL_correct(U, Ustar, h)
+
+# 5. second energy half-step
+Up_old = pointer/state checkpoint
+Up = energy_block_thomas_CN(Up, source=0, h)
+Qmid = 0.5 * (cat_source(Up_old) + cat_source(Up))
+Us = energy_block_thomas_CN(Us, source=Qmid, h)
+\end{lstlisting}
+
+\section*{8. 三步之间的并行关系与验证}
+
+三个子步的依赖关系如下：
+\begin{equation}
+ E_h\ \xrightarrow{\text{event}}\ 
+ T_h\ \xrightarrow{\text{event}}\ 
+ A_{\Delta x}\ \xrightarrow{\text{event}}\ 
+ T_h\ \xrightarrow{\text{event}}\ E_h.                    \tag{76}
+\end{equation}
+同一子步内：
+\begin{itemize}
+\item Energy：lane 之间独立，能量组在 lane 内有 block-Thomas 依赖；
+\item Transport：$(g,\ell,i,j,p,r)$ 全部独立，只读取固定 stencil；
+\item Angle：$(g,\ell,p,r)$ 的角平面独立，平面内部由 PCG 迭代；
+\item 主/次粒子的 Transport 和 Angle 可以用不同 CUDA streams 并发；
+\item 二次粒子的两个 Energy 半步必须等待对应主粒子端点源。
+\end{itemize}
+
+应执行下列检查：
+\begin{enumerate}
+\item Energy：用 $T=0$ 的 $2\times2$ 块系统与显式块高斯消元逐元素比较。
+\item Energy：$S$ 常数时验证能量只向低能组传播，并检查总能量误差。
+\item Transport：固定角度的高斯平移验证二阶 Heun 收敛；检查式 (47) 的 CFL。
+\item Angle：小角条件下 PCG 结果与 DST 结果比较；完整度量用制造解验证二阶角收敛。
+\item Angle：检查 $A=W-\kappa D_G$ 的对称性和 PCG 残差。
+\item 组合：分别缩小 $\Delta x$、$\Delta E$、$\Delta y$、$\Delta z$、$\Delta u$、$\Delta v$，
+确认 Strang 误差和三个子步误差按预期下降。
+\end{enumerate}
+
+\section*{9. 关键参数和实现建议}
+
+\begin{center}
+\begin{tabularx}{0.96\textwidth}{>{\bfseries}lXX}
+\toprule
+参数 & 推荐起点 & 作用\\
+\midrule
+$h=\Delta x/2$ & 由式 (47) 检查后确定 & 两个 Energy/Transport 半步长度\\
+$\alpha$ & $2$ 或 $T$ 加权 penalty & SIPG 正定性与涨落稳定性\\
+$\varepsilon_{\rm PCG}$ & $10^{-8}$--$10^{-10}$ & Angle 线性求解误差\\
+$G_{\rm tile}$ & $32$ 或 $64$ & 灾变源输出能量 tile\\
+Energy chunk & 能量全组、lane 分块 & 保持 block-Thomas 的能量依赖\\
+Angle batch & 一个 $(y,z,g,\ell)$ 平面 & shared-memory PCG\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+完整度量 Angle 路径优先保证方程正确性；在 GPU 性能调优时依次尝试：
+预计算几何系数、shared-memory stencil、warp reduction、PCG 预条件器、能量因子缓存、
+ping-pong 指针交换、pinned host 双缓冲和多 stream。只有在确认小角误差可接受后，
+才使用式 (72)--(75) 的 DST 快速路径。
+
+\end{document}

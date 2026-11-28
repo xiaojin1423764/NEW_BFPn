@@ -1,0 +1,35 @@
+# Publish source code and editable documentation only.
+*
+!*/
+!.gitignore
+!README.md
+!*.md
+!*.tex
+!*.py
+!*.cu
+!*.cuh
+!*.cpp
+!*.hpp
+!*.h
+!*.c
+!*.cmake
+!CMakeLists.txt
+!*.inp
+!README.txt
+
+# Generated trees, dependencies, and binary/media files stay local.
+**/build/
+**/build-*/
+**/venv/
+**/.venv/
+**/__pycache__/
+**/results/
+**/wheels/
+*.pdf
+*.png
+*.jpg
+*.jpeg
+*.svg
+*.gif
+*.webp
+*.pyc

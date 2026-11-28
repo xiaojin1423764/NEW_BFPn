@@ -1,0 +1,311 @@
+\documentclass[11pt,a4paper,fontset=fandol]{ctexart}
+\usepackage[margin=2cm]{geometry}
+\usepackage{amsmath,amssymb,bm,mathtools,booktabs,enumitem,hyperref}
+\hypersetup{unicode=true,pdfencoding=auto,colorlinks=true,linkcolor=blue,
+  pdftitle={投影线性 Boltzmann 方程的核心数值算法}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.45em}
+\newcommand{\dd}{\,\mathrm d}
+\newcommand{\q}{q}
+\newcommand{\vct}[1]{\bm{#1}}
+\newcommand{\jump}[1]{[\![#1]\!]}
+\newcommand{\avg}[1]{\{\!\{#1\}\!\}}
+
+\title{投影线性 Boltzmann 方程的核心数值算法}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+本文只整理模型、算子分裂和离散算法的核心数学内容，省略具体工程实现细节。
+
+\section*{1. 方程与 Strang 分裂}
+
+定义投影坐标中的几何因子
+\begin{equation}
+ \q(u,v)=1+u^2+v^2,
+ \qquad
+ G(u,v)=\frac1{\sqrt q}
+ \begin{pmatrix}1+u^2&uv\\uv&1+v^2\end{pmatrix}.
+ \tag{1}
+\end{equation}
+投影未知量记为 $f$。在固定材料中，主粒子和一次灾变散射粒子分别满足
+\begin{align}
+ \partial_x f_p&=L f_p, & f_p(0)&=f_{\rm in},\notag\\
+ \partial_x f_s&=L f_s+C[f_p], & f_s(0)&=0.                 \tag{2}
+\end{align}
+其中
+\begin{align}
+ Lf={}&-u\partial_yf-v\partial_zf
+ +\frac{\rho\sigma_{tr}}2q^{3/2}
+ \nabla_{(u,v)}\!\cdot\left[G\nabla_{(u,v)}(\sqrt q\,f)\right]\notag\\
+ &+\rho\sqrt q\,\partial_E(Sf)
+ +\frac{\rho\sqrt q}{2}\partial_E^2(Tf)
+ -\sigma_{c,t}\sqrt q\,f.                                  \tag{3}
+\end{align}
+\begin{align}
+ (Cf)(\vct r,\vct w,E)
+ ={}&\int_{\mathcal U}\int_E^{E_{\max}}
+ \sigma_{c,s}(\vct r,\vct w',E'\to\vct w,E)
+ q(\vct w')^{-1}f(\vct r,\vct w',E')\,\dd E'\dd\vct w'. \tag{4}
+\end{align}
+
+把 $x$ 看作推进变量，完整深度步长为 $\Delta x$。采用对称 Strang 分裂：
+\begin{equation}
+ \boxed{
+ \Psi^{n+1}=E_{\Delta x/2}T_{\Delta x/2}A_{\Delta x}
+ T_{\Delta x/2}E_{\Delta x/2}\Psi^n .}                    \tag{5}
+\end{equation}
+这里 $E$ 是能量算子，$T$ 是横向输运，$A$ 是角度扩散。两个半步输运夹住一个整步角扩散，
+使非交换算子保持对称二阶分裂精度。
+
+\section*{2. 能量方向的 $P^1$-DG/SIPG 离散}
+
+\subsection*{2.1 基函数、迹和质量矩阵}
+
+把能量区间分为
+\begin{equation}
+ K_g=(E_{g-1/2},E_{g+1/2}),\qquad
+ \Delta E_g=E_{g+1/2}-E_{g-1/2}.                            \tag{6}
+\end{equation}
+在 $K_g$ 内使用
+\begin{equation}
+ f_h(E)=U_g^1\phi_g^1(E)+U_g^2\phi_g^2(E),\qquad
+ \phi_g^1=1,\quad
+ \phi_g^2=\frac{2(E-E_g)}{\Delta E_g}.                      \tag{7}
+\end{equation}
+因为 $E_{g\pm1/2}=E_g\pm\Delta E_g/2$，有
+\begin{equation}
+ f_g^-:=f_h(E_{g-1/2}^{+})=U_g^1-U_g^2,\qquad
+ f_g^+:=f_h(E_{g+1/2}^{-})=U_g^1+U_g^2.                    \tag{8}
+\end{equation}
+质量矩阵是基函数内积矩阵：
+\begin{equation}
+ M_g=\begin{pmatrix}\Delta E_g&0\\0&\Delta E_g/3\end{pmatrix},
+ \qquad (M_g)_{ab}=\int_{K_g}\phi_g^a\phi_g^b\,\dd E.   \tag{9}
+\end{equation}
+非对角元为零是因为常数基函数和关于单元中心奇对称的斜率基函数正交。
+
+\subsection*{2.2 能量损失与灾变碰撞损失}
+
+固定角点 $(u_i,v_j)$，记
+\begin{equation}
+ c_{ij}=\rho\sqrt{q_{ij}},\qquad
+ \ell_{g,ij}=\sigma_{c,t,g}\sqrt{q_{ij}}.                  \tag{10}
+\end{equation}
+连续能量项为
+\begin{equation}
+ c_{ij}\partial_E(Sf)-\ell_{g,ij}f.                       \tag{11}
+\end{equation}
+由于能量从高能流向低能，界面 $E_{g+1/2}$ 的上风值来自高能组 $K_{g+1}$：
+\begin{equation}
+ \widehat{Sf}_{g+1/2}=S_{g+1/2}f_{g+1}^-
+ =S_{g+1/2}(U_{g+1}^1-U_{g+1}^2).                            \tag{12}
+\end{equation}
+用 $\phi_g^1=1$ 测试并除以 $(M_g)_{11}=\Delta E_g$，得到
+\begin{align}
+ (L_{S,c}U)_g^1={}&
+ \frac{c_{ij}S_{g+1/2}}{\Delta E_g}(U_{g+1}^1-U_{g+1}^2)
+ -\frac{c_{ij}S_{g-1/2}}{\Delta E_g}(U_g^1-U_g^2)
+ -\ell_{g,ij}U_g^1.                                       \tag{13}
+\end{align}
+对 $\phi_g^2$ 测试则得到第二模态方程；其界面项带有 $\phi_g^2(E_{g-1/2})=-1$、
+$\phi_g^2(E_{g+1/2})=1$，并因 $(M_g)_{22}=\Delta E_g/3$ 产生因子 3。
+
+\subsection*{2.3 能量涨落的 SIPG 离散}
+
+将能量涨落项拆为
+\begin{equation}
+ \frac{c_{ij}}2\partial_E^2(Tf)
+ =\frac{c_{ij}}2\partial_E(T\partial_Ef)
+ +\frac{c_{ij}}2\partial_E(T_Ef).                         \tag{14}
+\end{equation}
+第一项用对称内惩罚 Galerkin（SIPG）离散。界面定义
+\begin{equation}
+ \jump f=f^- -f^+,\qquad
+ \avg{T\partial_Ef}=\frac{(T\partial_Ef)^-+(T\partial_Ef)^+}{2},\qquad \alpha=2. \tag{15}
+\end{equation}
+惩罚项的典型形式为
+\begin{equation}
+ \frac{\alpha T_e}{h_e}\jump f\jump v,                    \tag{16}
+\end{equation}
+它抑制相邻 DG 单元的非物理跳跃，但不强制解完全连续。$\alpha$ 是数值稳定化参数，不是物理常数。
+
+在均匀网格 $\delta=\Delta E$ 上，定义左右界面跳跃
+\begin{align}
+ J_g^-&=U_{g-1}^1+U_{g-1}^2-U_g^1+U_g^2,\notag\\
+ J_g^+&=U_g^1+U_g^2-U_{g+1}^1+U_{g+1}^2,                  \tag{17}
+\end{align}
+以及平均扩散通量
+\begin{align}
+ G_g^-&=\frac{T_{g-1/2}}{\delta}(U_{g-1}^2+U_g^2),\notag\\
+ G_g^+&=\frac{T_{g+1/2}}{\delta}(U_g^2+U_{g+1}^2).          \tag{18}
+\end{align}
+投影到两个 DG 模态并除以质量矩阵后，本文采用的 SIPG 残量为
+\begin{align}
+ Q_{1,g}&=\frac{G_g^+-G_g^-}{\delta}-\frac{2(J_g^+-J_g^-)}{\delta},\notag\\
+ Q_{2,g}&=\frac{3(G_g^++G_g^-)}{\delta}
+ +\frac{3(T_{g+1/2}J_g^++T_{g-1/2}J_g^-)}{\delta^2}
+ -\frac{12\bar T_gU_g^2}{\delta^2}
+ -\frac{6(J_g^++J_g^-)}{\delta}.                          \tag{19}
+\end{align}
+其中 $\bar T_g=(T_{g-1/2}+T_{g+1/2})/2$。式(19)中的系数来自端点值、$\partial_E\phi_g^2=2/\delta$、
+质量矩阵和 $\alpha=2$，不是额外的物理源项。
+
+\subsection*{2.4 能量 CN 与块三对角系统}
+
+把阻止、损失和涨落贡献合并为
+\begin{equation}
+ (L_E\vct U)_g=A_g\vct U_{g-1}+B_g\vct U_g+C_g\vct U_{g+1},\qquad
+ \vct U_g=(U_g^1,U_g^2)^T.                                  \tag{20}
+\end{equation}
+对长度 $h$ 的能量半步使用 Crank--Nicolson：
+\begin{equation}
+ \left(I-\frac h2L_E\right)\vct U^+
+ =\left(I+\frac h2L_E\right)\vct U^-+h\vct Q.              \tag{21}
+\end{equation}
+展开后，每个能量组满足
+\begin{equation}
+ \mathbb A_g\vct U_{g-1}^++\mathbb B_g\vct U_g^+
+ +\mathbb C_g\vct U_{g+1}^+=\vct d_g,                     \tag{22}
+\end{equation}
+这是沿能量方向的 $2\times2$ 块三对角系统。这里的块矩阵是数值离散后的邻组耦合，不是新的物理算子。
+
+\section*{3. 灾变散射源}
+
+将灾变截面近似分解为
+\begin{equation}
+ \sigma_{c,s}\simeq \sigma_{c,t,g'}K^E_{g,g'}K^\Omega_{g',m',m},
+ \qquad g\le g'.                                           \tag{23}
+\end{equation}
+其中 $K^E$ 是能量转移核，$K^\Omega$ 是角度转移核。角度积分权重 $q_{m'}^{-1}omega^u_{i'}\omega^v_{j'}$
+并入 $K^\Omega$。
+
+对输入主粒子的 DG 系数，输出常数模态源可写成
+\begin{align}
+ Q^1_{g,m}=\Delta E\sum_{g'}\sum_{m'}\bigg[
+ K^{E,1}_{g,g'}K^\Omega_{g',m',m}\max(U^1_{p,g',m'},0)\notag\\
+ +\frac13K^{E,2}_{g,g'}K^\Omega_{g',m',m}U^2_{p,g',m'}\bigg]. \tag{24}
+\end{align}
+因质量矩阵关系，斜率模态贡献带有 $1/3$。若采用只保留源平均值的近似，可令 $Q^2_{g,m}=0$；
+源在目标能量组内变化明显时，应在 Gauss 点计算并投影两个模态。
+
+在一个能量半步中，二次源采用端点中心化：
+\begin{equation}
+ \vct Q^{\rm mid}=\frac12\left[C\vct U_p^-+C\vct U_p^+\right].                   \tag{25}
+\end{equation}
+若 $C$ 线性，可先平均再作用；若含 $\max(U^1,0)$ 等非线性，必须分别计算两个端点源再平均。
+
+\section*{4. 横向输运：MUSCL--Heun}
+
+固定 $(g,\ell,u_i,v_j)$ 后，横向输运为
+\begin{equation}
+ \partial_xU+u_i\partial_yU+v_j\partial_zU=0.             \tag{26}
+\end{equation}
+在 $y$ 方向定义斜率比和限制器
+\begin{align}
+ \theta^y_{p,r}&=\frac{U_{p,r}-U_{p-1,r}}{U_{p+1,r}-U_{p,r}},\notag\\
+ \eta(\theta)&=\max\{0,\min(2\theta,1),\min(\theta,2)\},\notag\\
+ \delta^y_{p,r}&=\eta(\theta^y_{p,r})(U_{p+1,r}-U_{p,r}).     \tag{27}
+\end{align}
+界面左右重构值为
+\begin{equation}
+ U^L_{p+1/2,r}=U_{p,r}+\frac12\delta^y_{p,r},\qquad
+ U^R_{p+1/2,r}=U_{p+1,r}-\frac12\delta^y_{p+1,r}.            \tag{28}
+\end{equation}
+定义 $u_i^+=\max(u_i,0)$、$u_i^-=\max(-u_i,0)$，上风通量为
+\begin{equation}
+ F^y_{p+1/2,r}=u_i^+U^L_{p+1/2,r}-u_i^-U^R_{p+1/2,r}.        \tag{29}
+\end{equation}
+有限体积通量散度为
+\begin{equation}
+ L_{\rm tr}(U_{p,r})=
+ \frac{F^y_{p+1/2,r}-F^y_{p-1/2,r}}{\Delta y}
+ +\frac{F^z_{p,r+1/2}-F^z_{p,r-1/2}}{\Delta z}.             \tag{30}
+\end{equation}
+一个横向半步 $h=\Delta x/2$ 使用 Heun：
+\begin{align}
+ U^*&=U^n-hL_{\rm tr}(U^n),\notag\\
+ U^{n+1}&=U^n-\frac h2\left[L_{\rm tr}(U^n)+L_{\rm tr}(U^*)\right]. \tag{31}
+\end{align}
+显式稳定性要求
+\begin{equation}
+ h\left(\frac{|u_i|}{\Delta y}+\frac{|v_j|}{\Delta z}\right)\le C_{\rm CFL},\qquad C_{\rm CFL}\lesssim1. \tag{32}
+\end{equation}
+若不满足，令
+\begin{equation}
+ N_{\rm sub}=\left\lceil\frac{h(|u|_{\max}/\Delta y+|v|_{\max}/\Delta z)}{C_{\rm CFL}}\right\rceil,
+ \qquad h_{\rm sub}=h/N_{\rm sub},                         \tag{33}
+\end{equation}
+连续执行 $N_{\rm sub}$ 个小的 Heun 步，最终输出作为该输运半步结果。
+
+\section*{5. 完整度量角度扩散与 PCG}
+
+令
+\begin{equation}
+ \chi_{ij}=\sqrt{q_{ij}}U_{ij},\qquad
+ D_G\chi=\nabla_{(u,v)}\cdot(G\nabla_{(u,v)}\chi).          \tag{34}
+\end{equation}
+取 $\chi,\varphi\in H_0^1(\mathcal U)$，连续弱式为
+\begin{equation}
+ -\int_{\mathcal U}\varphi D_G\chi\,\dd u\dd v
+ =\int_{\mathcal U}(\nabla\varphi)^TG\nabla\chi\,\dd u\dd v. \tag{35}
+\end{equation}
+矩形角单元使用双线性 $Q^1$ 基函数。参考单元上的局部刚度矩阵用 $2\times2$
+Gauss--Legendre 求积：
+\begin{equation}
+ (K_K)_{ab}=|J_K|\sum_{m=1}^4\widehat\omega_m
+ \left[J_K^{-T}\widehat\nabla\widehat N_a(\widehat{\vct w}_m)\right]^T
+ G(F_K(\widehat{\vct w}_m))
+ \left[J_K^{-T}\widehat\nabla\widehat N_b(\widehat{\vct w}_m)\right]. \tag{36}
+\end{equation}
+同时装配 $G^{11},G^{12},G^{22}$ 的贡献。禁止分别点采样两个混合导数块后再拼接，也不能
+事后对称化。先在完整节点空间作行和质量集块，再消去零 Dirichlet 边界自由度；均匀网格有
+\begin{equation}
+ M_L=\Delta u\Delta v I,\qquad D_G=-M_L^{-1}K_G,\qquad
+ q^{-2}\partial_x\chi=\frac{\rho\sigma_{tr,g}}2D_G\chi.    \tag{37}
+\end{equation}
+$K_G$ 对称正定，故 $D_G$ 对称负定，并且每个内点最多与八个邻点耦合。式 (37) 左端使用
+$M_{q^{-2},L}=M_LW$ 的节点质量集块，$W=\operatorname{diag}(q_{ij}^{-2})$。
+长度 $\Delta x$ 的 Crank--Nicolson 离散为
+\begin{equation}
+(W-\kappa_gD_G)\chi^{n+1}=(W+\kappa_gD_G)\chi^n,\qquad
+ W_{ij}=q_{ij}^{-2},\quad
+ \kappa_g=\frac{\Delta x\rho\sigma_{tr,g}}4.                \tag{38}
+\end{equation}
+由于 $W$ 正定、$D_G$ 对称负定，左端矩阵对称正定，可用预条件共轭梯度法求解。
+
+PCG 对 $Ax=b$ 的基本迭代为
+\begin{align}
+ r_0&=b-Ax_0,\qquad z_0=P^{-1}r_0,\qquad p_0=z_0,\notag\\
+ \alpha_k&=\frac{r_k^Tz_k}{p_k^TAp_k},\qquad x_{k+1}=x_k+\alpha_kp_k,\notag\\
+ r_{k+1}&=r_k-\alpha_kAp_k,\qquad z_{k+1}=P^{-1}r_{k+1},\notag\\
+ \beta_k&=\frac{r_{k+1}^Tz_{k+1}}{r_k^Tz_k},\qquad p_{k+1}=z_{k+1}+\beta_kp_k. \tag{39}
+\end{align}
+可采用加权 Jacobi 预条件器
+\begin{equation}
+ (P^{-1}r)_{ij}=r_{ij}/A_{ij,ij},\qquad
+ \frac{\|r_k\|_2}{\|b\|_2}<\varepsilon_{\rm PCG}.                \tag{40}
+\end{equation}
+
+\section*{6. 一个完整深度步的算法顺序}
+
+对主粒子和二次粒子分别执行：
+\begin{enumerate}[leftmargin=2em]
+\item 能量半步 $E_{\Delta x/2}$：解式(21)的能量块三对角系统；
+\item 横向输运半步 $T_{\Delta x/2}$：执行式(31)，必要时按式(33)子循环；
+\item 角度扩散整步 $A_{\Delta x}$：解式(38)的角度 SPD 系统；
+\item 再做一个横向输运半步；
+\item 再做一个能量半步。二次粒子的能量半步右端同时加入式(25)的端点中心灾变源。
+\end{enumerate}
+该顺序对应式(5)，将连续能量损失、能量涨落、横向平流、角度扩散和灾变散射分别离散，
+并通过对称排列保持整体二阶分裂精度。
+
+\section*{参考资料}
+\begin{enumerate}
+\item X. Zhang, X. Bai, M. Tang, \emph{A deterministic solver for the linear Boltzmann model of a single mono-directional proton beam}, arXiv:2504.00340v1, 2025.
+\item 投影线性 Boltzmann 方程的完整扩展报告。
+\end{enumerate}
+
+\end{document}
