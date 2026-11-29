@@ -7333,7 +7333,7 @@ void BFPnSolver::saveUvDosePlane(double requested_depth, double actual_depth,
     const int n_angle=grid.Nmu*grid.Nom;
     if (d_uv_dose_plane.getSize() < static_cast<size_t>(3*n_angle))
         d_uv_dose_plane.allocate(3*n_angle);
-    uvDosePlaneKernel<<<1,128>>>(
+    uvDosePlaneKernel<<<(n_angle + 127) / 128,128>>>(
         d_F.data(),d_f_F.data(),d_F1.data(),d_f_F1.data(),
         d_primary_S_s.data(),d_primary_sigma_c.data(),d_primary_T_c.data(),
         d_S_s.data(),d_sigma_c.data(),d_T_c.data(),d_en.data(),

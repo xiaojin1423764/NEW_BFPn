@@ -29,10 +29,15 @@ SOURCE = {
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--case', choices=CASES)
+parser.add_argument('--angle', type=int, choices=(11, 21), default=11)
+parser.add_argument('--skip-completed', action='store_true')
 args = parser.parse_args()
 
+if args.angle != 11:
+    OUT = OUT.with_name(f'uv_four_case_angle{args.angle}')
+
 base = json.loads(BASE.read_text())
-binary = ROOT / 'build-uv/bfp_full_metric_solver'
+binary = ROOT / ('build-uv21' if args.angle == 21 else 'build-uv') / 'bfp_full_metric_solver'
 env = os.environ.copy()
 env['LD_LIBRARY_PATH'] = ':'.join(str(p) for p in
     (ROOT / 'venv/lib/python3.12/site-packages/nvidia').glob('*/lib')) + ':' + env.get('LD_LIBRARY_PATH', '')
@@ -44,6 +49,10 @@ for case in ([args.case] if args.case else CASES):
     extent, depths = CASES[case]
     folder = OUT / case
     if folder.exists():
+        status_file = folder / 'status.json'
+        if args.skip_completed and status_file.exists() and json.loads(status_file.read_text()).get('complete'):
+            print(f'Skipping completed {case}', flush=True)
+            continue
         raise SystemExit(f'Refusing to overwrite {folder}')
     folder.mkdir(parents=True)
     command = base['command'].copy()
@@ -53,6 +62,8 @@ for case in ([args.case] if args.case else CASES):
                        ('--output-dir', folder),
                        ('--secondary-data', SOURCE[material])]:
         command[command.index(key) + 1] = str(value)
+    for key in ('--nmu', '--nom'):
+        command[command.index(key) + 1] = str(args.angle)
     command += ['--uv-dose-depths', ','.join(str(v) for v in depths)]
     inputs = {
         str(p): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -66,7 +77,7 @@ for case in ([args.case] if args.case else CASES):
     }
     manifest = {
         'case': case, 'command': command, 'grid': {'nx': 2000, 'ny': 14, 'nz': 14,
-            'ng': 500, 'nmu': 11, 'nom': 11},
+            'ng': 500, 'nmu': args.angle, 'nom': args.angle},
         'x_domain_cm': extent, 'uv_requested_depths_cm': depths,
         'physics': 'Baseline weak source projection; S=T=1; material Eq.112+113 score.',
         'source_table_note': 'Published 230 MeV independent source table reused at 100 MeV; no new fit.',
