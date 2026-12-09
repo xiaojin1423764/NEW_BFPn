@@ -68,3 +68,10 @@ displayed equation: angle-local energy matrices, projected catastrophic source,
 full-metric angular diffusion, projected normalization, and IDD quadrature.
 Paper-only streaming/lite/legacy paths are rejected rather than silently
 running a mixed equation.
+
+## Spherical domain
+
+`spherical_solver.py` uses the same full-metric CPU operators in a rigid beam
+frame, with an absorbing sphere and global A-to-B depth scoring. The independent
+CUDA builder and two-incidence runner are documented in
+[the spherical experiment](../../../verification/sphere/README.md).

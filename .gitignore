@@ -43,3 +43,5 @@
 # CMake-generated files inside custom-named build directories.
 **/CMakeFiles/
 **/cmake_install.cmake
+
+!verification/sphere/sphere_methods.inc

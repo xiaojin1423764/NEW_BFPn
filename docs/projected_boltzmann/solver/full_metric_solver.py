@@ -540,7 +540,8 @@ class FullMetricSolver:
                 ).reshape(self.grid.ng, self.grid.ny, self.grid.nz)
         return result
 
-    def score_idd(self) -> tuple[float, float]:
+    def score_dose_planes(self) -> tuple[np.ndarray, np.ndarray]:
+        """Local primary and total dose on the transverse Cartesian grid."""
         primary_rhs = self._energy_rhs(self.primary)
         secondary_rhs = self._energy_rhs(self.secondary)
         source = self._source(self.primary)
@@ -567,6 +568,10 @@ class FullMetricSolver:
         )
         primary_dose = (primary_power + primary_cutoff) / self.density
         total_dose = (total_power + total_cutoff) / self.density
+        return primary_dose, total_dose
+
+    def score_idd(self) -> tuple[float, float]:
+        primary_dose, total_dose = self.score_dose_planes()
         area = self.grid.dy * self.grid.dz
         return float(np.sum(primary_dose) * area), float(np.sum(total_dose) * area)
 
