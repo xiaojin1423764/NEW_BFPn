@@ -20,6 +20,14 @@ set(energy "${GENERATED_PROJECT}/src/energy_solver.cu")
 read_source("${bfp}" bfp_text)
 read_source("${energy}" energy_text)
 
+# The CLI option disables spatial positivity clipping for both transported
+# populations. Restricting it by the primary pointer silently clips secondary
+# means in the full-memory coupled path, unlike the streaming pair path.
+string(REPLACE
+"F == d_F.data() && phys.no_spatial_clipping"
+"phys.no_spatial_clipping"
+bfp_text "${bfp_text}")
+
 string(REPLACE "#include \"bfpm_solver.cuh\""
                "#include \"bfpm_solver.cuh\"\n#include \"projected_weights.cuh\""
                bfp_text "${bfp_text}")

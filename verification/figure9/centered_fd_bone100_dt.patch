@@ -1,0 +1,14 @@
+--- src/angle_diffusion.cu
++++ src/angle_diffusion.cu
+@@ -642,9 +642,9 @@
+     }
+     const int plane_count = Ng * nyz;
+     if (!sine_galerkin_data || sine_galerkin_data->ng != Ng ||
+-        std::abs(dt - 0.02) > 1.0e-12 ||
++        std::abs(dt - 0.005) > 1.0e-12 ||
+         std::abs(density - 1.757) > 1.0e-12) {
+-        throw std::runtime_error("centered FD operator parameters differ from bone230 file");
++        throw std::runtime_error("centered FD operator parameters differ from bone100 file");
+     }
+     FM_CUDA_CHECK(cudaMemsetAsync(d_failure, 0, sizeof(int), stream));
+     const size_t shared_bytes = threads_per_plane * sizeof(double);

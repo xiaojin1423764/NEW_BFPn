@@ -1,5 +1,10 @@
 # Bone230: centered-difference angular diffusion comparison
 
+The follow-up [FLUKA stopping replacement](fluka_stopping/README.md) runs
+both angular grids over the complete 40 cm domain. It finds that the measured
+PBONE S(E) removes most of the distal range offset in the full solver while
+slightly increasing peak-normalized entrance plateau errors.
+
 The isolated angle step uses the five-point centered Laplacian, zero-boundary
 DST-I modes, and a Crank–Nicolson multiplier, matching the angular operator
 in `BFPn_GPU/src/angle_diffusion.cu`. The rest of the `new-bfpn` solver and

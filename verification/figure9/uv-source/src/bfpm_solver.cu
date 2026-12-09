@@ -6844,7 +6844,7 @@ void BFPnSolver::stepCoupled(StepProfile* profile) {
         if (!phys.no_transport) {
             auto phase_start = Clock::now();
             transport_solver->solveEq18(F, d_Omend.data(), grid.Ng, n_angle, half_dt,
-                                        stream, F == d_F.data() && phys.no_spatial_clipping);
+                                        stream, phys.no_spatial_clipping);
             transport_solver_slope->solveEq18(
                 f_F, d_Omend.data(), grid.Ng, n_angle, half_dt,
                 stream_primary[1], true);
@@ -6866,7 +6866,7 @@ void BFPnSolver::stepCoupled(StepProfile* profile) {
         if (!phys.no_transport) {
             auto phase_start = Clock::now();
             transport_solver->solveEq18(F, d_Omend.data(), grid.Ng, n_angle, half_dt,
-                                        stream, F == d_F.data() && phys.no_spatial_clipping);
+                                        stream, phys.no_spatial_clipping);
             transport_solver_slope->solveEq18(
                 f_F, d_Omend.data(), grid.Ng, n_angle, half_dt,
                 stream_primary[1], true);

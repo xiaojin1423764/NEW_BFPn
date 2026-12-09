@@ -33,3 +33,9 @@ add_executable(test_projected_source
 target_link_libraries(test_projected_source PRIVATE CUDA::cudart)
 add_executable(test_projected_source_energy
   "${ROOT}/docs/projected_boltzmann/solver/cuda/test_projected_source_energy.cpp")
+
+add_executable(test_full_metric_sine_gpu EXCLUDE_FROM_ALL
+  "${CMAKE_CURRENT_SOURCE_DIR}/test_full_metric_sine_gpu.cu"
+  "${SOURCE}/src/angle_diffusion.cu")
+target_include_directories(test_full_metric_sine_gpu PRIVATE "${SOURCE}/src")
+target_link_libraries(test_full_metric_sine_gpu PRIVATE CUDA::cudart local_cublas)

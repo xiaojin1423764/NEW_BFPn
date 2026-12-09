@@ -1,0 +1,26 @@
+TITLE
+Independent local PWATER moments, monoenergetic pencil beam
+DEFAULTS                                                              HADROTHE
+BEAM            -0.1         0         0         0         0         1PROTON
+BEAMPOS            0         0         0                              
+GEOBEGIN                                                              COMBNAME
+  0 0
+RPP world -100 100 -100 100 -100 100
+RPP foil -4 4 -4 4 0 0.02
+END
+regBH 5 +world -foil
+water 5 +foil
+END
+GEOEND
+MATERIAL        15.0       0.0       2.2       0.0       0.0       0.0PHOSPHO
+MATERIAL        16.0       0.0       2.0       0.0       0.0       0.0SULFUR
+MATERIAL         0.0       0.0     1.757       0.0       0.0       0.0PBONE
+COMPOUND      -0.042  HYDROGEN    -0.194    CARBON     -0.04  NITROGENPBONE
+COMPOUND      -0.425    OXYGEN    -0.001    SODIUM    -0.002  MAGNESIUPBONE
+COMPOUND      -0.092   PHOSPHO    -0.003    SULFUR    -0.201   CALCIUMPBONE
+ASSIGNMAT      PBONE     water                                        
+ASSIGNMAT   BLCKHOLE     regBH                                        
+USERDUMP         100        49         0         1                    LOCAL
+RANDOMIZ           1   2231207                                        
+START         100000                                                  
+STOP

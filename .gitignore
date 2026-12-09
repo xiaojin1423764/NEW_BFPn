@@ -16,6 +16,12 @@
 !CMakeLists.txt
 !*.inp
 !README.txt
+!verification/figure9/centered_fd_angle.patch
+!verification/figure9/fluka_stopping_table.patch
+!verification/figure9/centered_fd_bone100_dt.patch
+!verification/figure9/psi_angle_order.patch
+!verification/figure9/bone_baseline.lock.json
+!verification/figure9/fluka_unrestricted_stopping/mgdraw_getlet.f
 
 # Generated trees, dependencies, and binary/media files stay local.
 **/build/
@@ -33,3 +39,7 @@
 *.gif
 *.webp
 *.pyc
+
+# CMake-generated files inside custom-named build directories.
+**/CMakeFiles/
+**/cmake_install.cmake

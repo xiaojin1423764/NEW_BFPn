@@ -1,0 +1,61 @@
+{
+  "name": "bone_centered_fd_fluka_stopping_11x11",
+  "purpose": "Fixed bone100 and bone230 comparison baseline for subsequent bone studies.",
+  "runs": {
+    "bone100_angle11": {
+      "run_dir": "eq112_113_weak_reference_secondary/centered_fd_bone100/angle11/fluka_S",
+      "run_files_sha256": {
+        "run_manifest.json": "27f135ff1143300a42fefa27065beb439faff753b8070ac48b1db4dd6e901ae7",
+        "status.json": "2b830a881a6899ebd114e48de57bf6ae252be9b36a468453ce37ee39cf47763d",
+        "dose_components_audit.csv": "ca3757dfbc3355e3ee4c8b81e5758a657e1fc64028d1bff1de82d884abd6b20d",
+        "idd_output.txt": "e1809be8084d3d74d8c9ff634fdbdbcc02282d63c828e4cffa0945e311fbd569",
+        "idd_total_output.txt": "f9eb98b812d607a9846ff4a3aafeea2d337433ad8600525cbc324794dbaaa11a",
+        "stopping_faces_audit.csv": "6b91e57da88f7ce467ce330de5bc46f2d01c7f3ff007903c1591ad84b0489dc4"
+      },
+      "binary_sha256": "a895862d5367afb1cda85628599112dbfb3720089a628ab3077d2f8a4e1abc22",
+      "operator_sha256": "ccbf8b0386133154c8f5e1a6cc35a3d2959655f711d8741f9ef3bd57ef35627f",
+      "stopping_table_sha256": "0552e6e643a3bfca794621b90fdb1c8bfb84a5e332907b1eac31665929d859d1"
+    },
+    "bone230_angle11": {
+      "run_dir": "eq112_113_weak_reference_secondary/centered_fd_bone230/fluka_stopping/angle11/full",
+      "run_files_sha256": {
+        "run_manifest.json": "54ef65eb6cf883280deb2db20d5a17a0f88346d18df2d53e96b0f06400253723",
+        "status.json": "bfab57734657334770d54c6318b0e373f4f961b20e762996138e53819d8e7bc4",
+        "dose_components_audit.csv": "9e2337f33f551c67e242763a454dac6c67e1e1ab62795aef29864d92d3393d96",
+        "idd_output.txt": "73919f5a1103cf2ddbed7f98565dc0bb71a5deeeb2f611d1355e2d1124b9295f",
+        "idd_total_output.txt": "09a35c26a1430954e2b96b2cb064b68dfd58eeafb7617df005e609485206e51b",
+        "stopping_faces_audit.csv": "6b91e57da88f7ce467ce330de5bc46f2d01c7f3ff007903c1591ad84b0489dc4"
+      },
+      "binary_sha256": "c199e5da3c2441ee9a55fb9c1e9c0b0642daa4ccf955a51da8a25a4187f59fcb",
+      "operator_sha256": "cdbd9129ba6a0b267e5cef6eb4ba6e4f201648a1937835ecd15c4336ca30332a",
+      "stopping_table_sha256": "0552e6e643a3bfca794621b90fdb1c8bfb84a5e332907b1eac31665929d859d1"
+    }
+  },
+  "comparison_files_sha256": {
+    "bone100_angle11": {
+      "comparison_metrics.csv": "1ef50a877bc64a8584739baa62fd2570f1e1fdd470e7fc47d07777293dfd6d19",
+      "idd_angle11_normalized.csv": "0dcb25c690d70fe0bc1de7543281347d8067e745621efccc04c9a738fa4e135b",
+      "idd_angle11_fluka_stopping.pdf": "dc818d84d2330a9fb731796a0ad9df805bba4e03d25cde28cc6a60f53b848d7c"
+    },
+    "bone230_angle11": {
+      "comparison_metrics.csv": "3e992c5a6e27028871d3ff3c1f65ee9fc892d1c844062a73764fd9d2c6312807",
+      "idd_angle11_normalized.csv": "d84ccc1462bf861c1483b2adc3ceea6d95ff9c77596b36b0cdd6fcf54cceb8e2",
+      "idd_angle11_fluka_stopping.pdf": "43806b3429ad5ec45b721add55b3d1faf3e83a5837c94fc370a159d7a14d7af8"
+    }
+  },
+  "fluka_reference_files_sha256": {
+    "bone_100": {
+      "idd_primary_output.txt": "80dc0a742d866914c9b1b96174194209c86341d0e5458c45d0f57251a08703f0",
+      "idd_secondary_difference.txt": "eb6eaaf23cfdde37965b2025d1ce57dd3f37a0e06f9d7fdac168947d89f16474"
+    },
+    "bone_230": {
+      "idd_primary_output.txt": "924200912f6a8c1676f40cf37784cd53e96b6dd3ab7adb2c9395edd85f2e1414",
+      "idd_secondary_difference.txt": "8485dbef6806afe1397f008f63e25b903ad931973ddc19f3cdccf17b140a856a"
+    }
+  },
+  "source_patches_sha256": {
+    "centered_fd_angle.patch": "8a71fe0ea9e74d2cc8b666f66437553ba12df1104c362d9f4bfa501fbce21d30",
+    "fluka_stopping_table.patch": "8bf7944e7fe422a84515b712210c3ae883e03e7c84b44003013aab8c9c1d4694",
+    "centered_fd_bone100_dt.patch": "71aabb80a65eeec07f16248bf96e44bb0ba09ff5ac9962a1ffe3aefd98442283"
+  }
+}

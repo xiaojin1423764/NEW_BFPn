@@ -1,0 +1,186 @@
+--- src/angle_diffusion.cu
++++ src/angle_diffusion.cu
+@@ -3,9 +3,25 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstdio>
++#include <cstdint>
++#include <fstream>
++#include <memory>
+ #include <stdexcept>
+ #include <string>
++#include <unordered_map>
++
++struct SineGalerkinGpuData {
++    double* matrix = nullptr;
++    double* delta = nullptr;
++    int ng = 0;
++    int n = 0;
++    ~SineGalerkinGpuData() {
++        if (matrix) cudaFree(matrix);
++        if (delta) cudaFree(delta);
++    }
++};
+ 
+ namespace {
+ 
+@@ -21,6 +37,49 @@
+ constexpr int kStencilWidth = 3;
+ constexpr int kStencilEntries = 9;
+ constexpr double kBreakdownTolerance = 1.0e-30;
++std::unordered_map<std::string, std::weak_ptr<SineGalerkinGpuData>> sine_cache;
++
++std::shared_ptr<SineGalerkinGpuData> loadSineGalerkinData(int n) {
++    const char* path = std::getenv("BFPN_CENTERED_FD_ANGLE_FILE");
++    if (!path || !*path) {
++        throw std::runtime_error("BFPN_CENTERED_FD_ANGLE_FILE is required");
++    }
++    const std::string key(path);
++    if (auto existing = sine_cache[key].lock()) {
++        if (existing->n != n) throw std::runtime_error("sine Galerkin grid mismatch");
++        return existing;
++    }
++    std::ifstream input(key, std::ios::binary);
++    if (!input) throw std::runtime_error("cannot open sine Galerkin operator: " + key);
++    int32_t header[2] = {};
++    input.read(reinterpret_cast<char*>(header), sizeof(header));
++    if (!input || header[0] != n || header[1] <= 0) {
++        throw std::runtime_error("invalid sine Galerkin operator header");
++    }
++    const size_t nangle = static_cast<size_t>(n) * n;
++    const size_t matrix_count = static_cast<size_t>(header[1]) * nangle * nangle;
++    const size_t delta_count = static_cast<size_t>(header[1]) * nangle;
++    std::vector<double> host_matrix(matrix_count);
++    std::vector<double> host_delta(delta_count);
++    input.read(reinterpret_cast<char*>(host_matrix.data()),
++               matrix_count * sizeof(double));
++    input.read(reinterpret_cast<char*>(host_delta.data()),
++               delta_count * sizeof(double));
++    if (!input) throw std::runtime_error("truncated sine Galerkin operator");
++    auto data = std::make_shared<SineGalerkinGpuData>();
++    data->n = n;
++    data->ng = header[1];
++    FM_CUDA_CHECK(cudaMalloc(&data->matrix, matrix_count * sizeof(double)));
++    FM_CUDA_CHECK(cudaMalloc(&data->delta, delta_count * sizeof(double)));
++    FM_CUDA_CHECK(cudaMemcpy(data->matrix, host_matrix.data(),
++                             matrix_count * sizeof(double), cudaMemcpyHostToDevice));
++    FM_CUDA_CHECK(cudaMemcpy(data->delta, host_delta.data(),
++                             delta_count * sizeof(double), cudaMemcpyHostToDevice));
++    sine_cache[key] = data;
++    std::fprintf(stderr, "CENTERED_FD_DST loaded grid=%dx%d energy=%d matrix_bytes=%zu\n",
++                 n, n, data->ng, matrix_count * sizeof(double));
++    return data;
++}
+ 
+ int nextPowerOfTwo(int value) {
+     int result = 32;
+@@ -94,6 +153,37 @@
+     return result;
+ }
+ 
++__global__ void sineGalerkinAngularStepKernel(
++    double* state,
++    const double* matrix,
++    const double* delta,
++    const double* sqrt_q,
++    int nangle,
++    int nyz,
++    double h2) {
++    const int plane = blockIdx.x;
++    const int row = threadIdx.x;
++    const int energy = plane / nyz;
++    const long long base = static_cast<long long>(plane) * nangle;
++    extern __shared__ double input[];
++    __shared__ int is_center_delta;
++    if (row < nangle) {
++        input[row] = state[base + row];
++    } else {
++        input[row] = 0.0;
++    }
++    __syncthreads();
++    if (row < nangle) {
++        double result = 0.0;
++        const double* plane_matrix =
++            matrix + static_cast<long long>(energy) * nangle * nangle;
++        for (int col = 0; col < nangle; ++col) {
++            result += plane_matrix[col * nangle + row] * input[col];
++        }
++        state[base + row] = result;
++    }
++}
++
+ __global__ void fullMetricCnPcgKernel(
+     double* state,
+     const double* sigma_tr,
+@@ -433,6 +523,7 @@
+ }
+ 
+ void AngleDiffusionSolver::release() {
++    sine_galerkin_data.reset();
+     if (d_dg_stencil) cudaFree(d_dg_stencil);
+     if (d_sqrt_q) cudaFree(d_sqrt_q);
+     if (d_weight) cudaFree(d_weight);
+@@ -471,6 +562,10 @@
+     cached_du = du;
+     cached_dv = dv;
+     cached_density = density;
++    if (Nmu != Nom) {
++        throw std::runtime_error("centered FD diagnostic requires square angular grid");
++    }
++    sine_galerkin_data = loadSineGalerkinData(Nmu);
+ 
+     FM_CUDA_CHECK(cudaMalloc(&d_dg_stencil,
+                              geometry.dg_stencil.size() * sizeof(double)));
+@@ -546,13 +641,17 @@
+         throw std::invalid_argument("invalid full-metric angle solve arguments");
+     }
+     const int plane_count = Ng * nyz;
++    if (!sine_galerkin_data || sine_galerkin_data->ng != Ng ||
++        std::abs(dt - 0.02) > 1.0e-12 ||
++        std::abs(density - 1.757) > 1.0e-12) {
++        throw std::runtime_error("centered FD operator parameters differ from bone230 file");
++    }
+     FM_CUDA_CHECK(cudaMemsetAsync(d_failure, 0, sizeof(int), stream));
+-    const size_t shared_bytes =
+-        static_cast<size_t>(5) * threads_per_plane * sizeof(double);
+-    fullMetricCnPcgKernel<<<plane_count, threads_per_plane, shared_bytes, stream>>>(
+-        F, sig_trg, d_dg_stencil, d_sqrt_q, d_weight,
+-        Nom, Nmu, nyz, plane_count, dt, density,
+-        max_iterations, relative_tolerance, d_failure);
++    const size_t shared_bytes = threads_per_plane * sizeof(double);
++    sineGalerkinAngularStepKernel<<<
++        plane_count, threads_per_plane, shared_bytes, stream>>>(
++        F, sine_galerkin_data->matrix, sine_galerkin_data->delta,
++        d_sqrt_q, n_angle, nyz, cached_du * cached_dv);
+     FM_CUDA_CHECK(cudaGetLastError());
+ }
+ 
+--- src/angle_diffusion.cuh
++++ src/angle_diffusion.cuh
+@@ -5,6 +5,7 @@
+ #include <cuda_runtime.h>
+ 
+ #include <vector>
++#include <memory>
+ 
+ #include "projected_weights.cuh"
+ 
+@@ -18,6 +19,8 @@
+     std::vector<double> weight;
+ };
+ 
++struct SineGalerkinGpuData;
++
+ // Host assembly used by both the CUDA solver and the independent regression test.
+ FullMetricAngularGeometry assembleFullMetricAngularGeometry(
+     int nmu, int nom, double du, double dv);
+@@ -110,6 +113,7 @@
+     double* d_weight;
+     int* d_failure;
+     double* d_energy_moment;
++    std::shared_ptr<SineGalerkinGpuData> sine_galerkin_data;
+ };
+ 
+ #endif

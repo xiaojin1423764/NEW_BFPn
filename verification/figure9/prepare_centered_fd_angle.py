@@ -10,8 +10,8 @@ import numpy as np
 from prepare_sine_galerkin_angle import bone_sigma_tr
 
 
-def build(n, output):
-    ng, dt, density, energy_min, length_e = 500, 0.02, 1.757, 1.0, 259.0
+def build(n, output, dt=0.02):
+    ng, density, energy_min, length_e = 500, 1.757, 1.0, 259.0
     h = 2 / (n + 1)
     indices = np.arange(1, n + 1)
     sine = np.sin(np.pi * np.outer(indices, indices) / (n + 1))
@@ -45,5 +45,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--angle', type=int, choices=(11, 21), required=True)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--dt', type=float, default=0.02,
+                        help='Depth step in cm (bone100: 0.005; bone230: 0.02)')
     args = parser.parse_args()
-    build(args.angle, args.output or Path('/tmp/new-bfpn-centered-fd-angle') / f'bone230_n{args.angle}.bin')
+    if args.dt <= 0:
+        parser.error('--dt must be positive')
+    build(args.angle, args.output or Path('/tmp/new-bfpn-centered-fd-angle') / f'bone230_n{args.angle}.bin', args.dt)

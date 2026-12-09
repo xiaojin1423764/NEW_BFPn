@@ -1,0 +1,49 @@
+* Generated from 2504.00340v1.pdf Section 4 and Table 1.
+* Paper coordinates: x=depth, y/z=transverse. FLUKA: z=depth, x/y=transverse.
+TITLE
+Paper homogeneous water 230 MeV proton beam
+DEFAULTS                                                              HADROTHE
+BEAM           -0.23-0.0039523-0.0023548-0.7064460-0.7064460       1.0PROTON
+BEAMPOS          0.0       0.0       0.0
+GEOBEGIN                                                              COMBNAME
+  0 0                       water slab for paper homogeneous IDD
+RPP world -100.0 100.0 -100.0 100.0 -100.0 100.0
+RPP target -4 4 -4 4 0.0 40
+RPP s001 -4 4 -4 4 0.00000000 6.00000000
+RPP s002 -4 4 -4 4 6.00000000 20.00000000
+RPP s003 -4 4 -4 4 20.00000000 28.00000000
+RPP s004 -4 4 -4 4 28.00000000 30.00000000
+RPP s005 -4 4 -4 4 30.00000000 31.00000000
+RPP s006 -4 4 -4 4 31.00000000 32.00000000
+RPP s007 -4 4 -4 4 32.00000000 32.40000000
+RPP s008 -4 4 -4 4 32.40000000 32.56000000
+RPP s009 -4 4 -4 4 32.56000000 32.70000000
+RPP s010 -4 4 -4 4 32.70000000 32.90000000
+RPP s011 -4 4 -4 4 32.90000000 33.20000000
+RPP s012 -4 4 -4 4 33.20000000 34.00000000
+RPP s013 -4 4 -4 4 34.00000000 40.00000000
+END
+regBH     5 +world -target
+r001      5 +s001
+r002      5 +s002
+r003      5 +s003
+r004      5 +s004
+r005      5 +s005
+r006      5 +s006
+r007      5 +s007
+r008      5 +s008
+r009      5 +s009
+r010      5 +s010
+r011      5 +s011
+r012      5 +s012
+r013      5 +s013
+END
+GEOEND
+MATERIAL         0.0       0.0         1       0.0       0.0       0.0PWATER
+COMPOUND     -0.1111  HYDROGEN   -0.8889    OXYGEN                    PWATER
+ASSIGNMAT     PWATER      r001      r013       1.0
+ASSIGNMAT   BLCKHOLE     regBH
+USERDUMP       100.0      49.0       0.0       1.0                    CROSSAUD
+RANDOMIZ         1.0   1230111
+START       200000.0
+STOP

@@ -1,0 +1,24 @@
+* Generated from 2504.00340v1.pdf Section 4 and Table 1.
+* Paper coordinates: x=depth, y/z=transverse. FLUKA: z=depth, x/y=transverse.
+TITLE
+Paper homogeneous water 230 MeV proton beam
+DEFAULTS                                                              HADROTHE
+BEAM           -0.23-0.0039523-0.0023548-0.7064460-0.7064460       1.0PROTON
+BEAMPOS          0.0       0.0       0.0
+GEOBEGIN                                                              COMBNAME
+  0 0                       water slab for paper homogeneous IDD
+RPP world -100.0 100.0 -100.0 100.0 -100.0 100.0
+RPP target -4 4 -4 4 0.0 40
+END
+regBH     5 +world -target
+regTarg   5 +target
+END
+GEOEND
+MATERIAL         0.0       0.0         1       0.0       0.0       0.0PWATER
+COMPOUND     -0.1111  HYDROGEN   -0.8889    OXYGEN                    PWATER
+ASSIGNMAT     PWATER   regTarg
+ASSIGNMAT   BLCKHOLE     regBH
+USERDUMP       100.0      49.0       0.0       0.0                    REMAUD
+RANDOMIZ         1.0   1230077
+START       200000.0
+STOP

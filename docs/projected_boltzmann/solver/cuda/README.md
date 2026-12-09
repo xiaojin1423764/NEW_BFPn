@@ -70,6 +70,14 @@ Strang sequence then uses the report's P1-DG/SIPG/CN energy step, MUSCL transpor
 full Q1 metric angle step, endpoint-centered first-scatter source, and projected
 IDD quadrature.
 
+`--no-spatial-clipping` disables spatial positivity clipping for both primary
+and secondary mean coefficients. The integrated overlay fixes the original
+coupled path, which applied this option only to primary. DG slope transport
+continues to preserve signs. This option restores the requested behavior; it
+does not enforce positivity or establish physical dose agreement. The water230
+stage energy audit and controlled runs are recorded under
+`verification/figure9/water230_depth_energy_order_angle11/discrete_energy_ledger/`.
+
 Physical primary-plus-secondary IDD still requires the same tabulated
 catastrophic kernel inputs used by the paper implementation. Without those
 tables, use `--primary-only`; a synthetic source is only a numerical test.

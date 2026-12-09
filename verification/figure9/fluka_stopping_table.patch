@@ -1,0 +1,155 @@
+--- src/bfpm_solver.cuh
++++ src/bfpm_solver.cuh
+@@ -48,6 +48,8 @@
+     double primary_straggling_scale;
+     double primary_bone_low_energy_stopping_scale;
+     double primary_bone_low_energy_straggling_scale;
++    // Diagnostic absolute S(E), MeV cm^2/g, shared by primary and secondary.
++    std::vector<double> stopping_absolute_mass_faces;
+     std::vector<double> primary_stopping_scale_faces;
+     std::vector<double> primary_straggling_scale_centers;
+     std::vector<double> primary_straggling_scale_faces;
+--- src/main.cu
++++ src/main.cu
+@@ -303,6 +303,7 @@
+     double loss_dose_fraction = 1.0;
+     std::string loss_dose_fraction_table_path;
+     std::string loss_deposit_energy_table_path;
++    std::string stopping_absolute_table_path;
+     std::string primary_stopping_scale_table_path;
+     std::string primary_straggling_scale_table_path;
+     std::string primary_straggling_absolute_table_path;
+@@ -433,6 +434,8 @@
+         } else if (arg == "--rho" && i + 1 < argc) {
+             density = std::stod(argv[++i]);
+             energy_density = density;
++        } else if (arg == "--stopping-table" && i + 1 < argc) {
++            stopping_absolute_table_path = argv[++i];
+         } else if (arg == "--stopping-scale" && i + 1 < argc) {
+             stopping_power_scale = std::stod(argv[++i]);
+         } else if (arg == "--straggling-scale" && i + 1 < argc) {
+@@ -758,6 +761,7 @@
+                       << "  --loss-dose-fraction <value> Diagnostic local deposition fraction for the catastrophic-loss dose term only (default: 1.0)\n"
+                       << "  --loss-dose-fraction-table <csv> Energy(MeV),fraction table overriding the scalar loss-dose fraction\n"
+                       << "  --loss-deposit-energy-table <csv> Energy(MeV),E_local_deposit(MeV) table for catastrophic-loss dose\n"
++                      << "  --stopping-table <csv> Diagnostic absolute S(E) in MeV/cm for BOTH primary and secondary; overrides paper S only\n"
+                       << "  --primary-stopping-scale-table <csv> Experimental Energy(MeV),scale table for primary stopping/range-out\n"
+                       << "  --primary-straggling-scale-table <csv> Experimental Energy(MeV),scale table for primary energy straggling\n"
+                       << "  --primary-straggling-absolute-table <csv> Experimental Energy(MeV),absolute T(E) in MeV^2 cm^2/g\n"
+@@ -924,6 +928,12 @@
+                   << "cannot be used with --paper-strict" << std::endl;
+         return 1;
+     }
++    if (!stopping_absolute_table_path.empty() &&
++        (!primary_stopping_scale_table_path.empty() ||
++         stopping_power_scale != 1.0 || bone_low_energy_stopping_scale != 1.0)) {
++        std::cerr << "--stopping-table cannot be combined with stopping scale overrides" << std::endl;
++        return 1;
++    }
+     if (!primary_straggling_scale_table_path.empty() &&
+         !primary_straggling_absolute_table_path.empty()) {
+         std::cerr << "--primary-straggling-scale-table and "
+@@ -1018,6 +1028,9 @@
+         }
+         if (!loss_deposit_energy_table_path.empty()) {
+             loss_deposit_energy_table_path = absolutePath(loss_deposit_energy_table_path);
++        }
++        if (!stopping_absolute_table_path.empty()) {
++            stopping_absolute_table_path = absolutePath(stopping_absolute_table_path);
+         }
+         if (!primary_stopping_scale_table_path.empty()) {
+             primary_stopping_scale_table_path =
+@@ -1095,6 +1108,31 @@
+             parseEnergyValueTable(loss_deposit_energy_table_path,
+                                   "loss-deposit energy"),
+             grid.Ng, grid.Lg / grid.Ng, grid.energy_min);
++    }
++    std::vector<double> stopping_absolute_mass_faces;
++    if (!stopping_absolute_table_path.empty()) {
++        const auto rows = parseEnergyValueTable(stopping_absolute_table_path,
++                                               "absolute stopping power");
++        if (!std::isfinite(energy_density) || energy_density <= 0.0) {
++            throw std::runtime_error("Stopping table requires positive finite energy density");
++        }
++        for (size_t j = 0; j < rows.size(); ++j) {
++            if (!std::isfinite(rows[j].first) || !std::isfinite(rows[j].second) ||
++                rows[j].second <= 0.0 ||
++                (j > 0 && rows[j].first <= rows[j - 1].first)) {
++                throw std::runtime_error("Stopping table needs finite increasing energies and positive stopping");
++            }
++        }
++        if (rows.size() < 2 || rows.front().first > grid.energy_min ||
++            rows.back().first < grid.energy_min + grid.Lg) {
++            throw std::runtime_error("Stopping table must cover all energy faces; extrapolation prohibited");
++        }
++        std::vector<double> faces(static_cast<size_t>(grid.Ng) + 1);
++        for (int j = 0; j <= grid.Ng; ++j) {
++            faces[static_cast<size_t>(j)] = grid.energy_min + j * (grid.Lg / grid.Ng);
++        }
++        stopping_absolute_mass_faces = resampleEnergyValueTableAt(rows, faces);
++        for (double& value : stopping_absolute_mass_faces) value /= energy_density;
+     }
+     std::vector<double> primary_stopping_scale_faces;
+     if (!primary_stopping_scale_table_path.empty()) {
+@@ -1194,6 +1232,7 @@
+     phys.primary_straggling_scale = straggling_scale;
+     phys.primary_bone_low_energy_stopping_scale = bone_low_energy_stopping_scale;
+     phys.primary_bone_low_energy_straggling_scale = bone_low_energy_straggling_scale;
++    phys.stopping_absolute_mass_faces = stopping_absolute_mass_faces;
+     phys.primary_stopping_scale_faces = primary_stopping_scale_faces;
+     phys.primary_straggling_scale_centers = primary_straggling_scale_centers;
+     phys.primary_straggling_scale_faces = primary_straggling_scale_faces;
+@@ -1345,6 +1384,12 @@
+                   << " MeV, max=" << *minmax.second << " MeV"
+                   << std::endl;
+     }
++    if (!stopping_absolute_mass_faces.empty()) {
++        std::cout << "DIAGNOSTIC absolute stopping table: " << stopping_absolute_table_path
++                  << "; both primary and secondary S replaced, MeV/cm divided by energy_density="
++                  << energy_density << "; paper S formula overridden, other strict operators retained"
++                  << std::endl;
++    }
+     if (!primary_stopping_scale_faces.empty()) {
+         const auto minmax = std::minmax_element(primary_stopping_scale_faces.begin(),
+                                                 primary_stopping_scale_faces.end());
+--- src/bfpm_solver.cu
++++ src/bfpm_solver.cu
+@@ -254,6 +254,9 @@
+ double stoppingMassAtEnergy(double E,
+                             const PhysicsParams& phys,
+                             const GridParams& grid) {
++    if (!phys.stopping_absolute_mass_faces.empty()) {
++        return interpolateFaceScale(phys.stopping_absolute_mass_faces, grid, E);
++    }
+     const auto composition = materialComposition(phys.material_name);
+     double weighted = 0.0;
+     for (const auto& elem : composition) {
+@@ -3231,8 +3234,26 @@
+         h_S_s[i] = phys.stopping_power_scale * weighted * baseline_scale;
+         h_primary_S_s[i] = phys.primary_stopping_power_scale
+                          * weighted * primary_scale;
+-    }
+-
++        if (!phys.stopping_absolute_mass_faces.empty()) {
++            if (phys.stopping_absolute_mass_faces.size() != static_cast<size_t>(grid.Ng) + 1) {
++                throw std::runtime_error("Absolute stopping table does not match Ng+1");
++            }
++            h_S_s[i] = phys.stopping_absolute_mass_faces[static_cast<size_t>(i)];
++            h_primary_S_s[i] = h_S_s[i];
++        }
++    }
++
++    if (!phys.stopping_absolute_mass_faces.empty()) {
++        std::ofstream audit("stopping_faces_audit.csv");
++        if (!audit) throw std::runtime_error("Cannot write stopping_faces_audit.csv");
++        audit << "energy_MeV,primary_stopping_MeV_per_cm,secondary_stopping_MeV_per_cm" << std::endl;
++        audit << std::setprecision(17);
++        for (int i = 0; i <= grid.Ng; ++i) {
++            audit << grid.energy_min + i * grid.dg << ","
++                  << phys.energy_density * h_primary_S_s[i] << ","
++                  << phys.energy_density * h_S_s[i] << std::endl;
++        }
++    }
+     d_S_s.copyFromHost(h_S_s.data(), grid.Ng + 1);
+     d_primary_S_s.copyFromHost(h_primary_S_s.data(), grid.Ng + 1);
+ }

@@ -8,6 +8,9 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import pymupdf
+import numpy as np
+
+from verify_bone_baseline import LOCK, snapshot
 
 ROOT = Path(__file__).resolve().parent / 'eq112_113_weak_reference_secondary'
 ANGLE21 = ROOT / 'uv_four_case_angle21'
@@ -16,6 +19,62 @@ FIELDS = ('delta_r90_mm', 'delta_r80_mm', 'delta_r50_mm',
           'delta_w80_20_mm', 'plateau_mae_pp', 'plateau_rmse_pp', 'plateau_max_pp')
 HEADERS = ('Case', 'Component', 'Angle', 'dR90', 'dR80', 'dR50',
            'dW80-20', 'Plateau MAE', 'Plateau RMSE', 'Plateau max')
+
+
+def corrected_idd_page(output):
+    """Use the completed DST-I + FLUKA stopping curves for all four cases."""
+    if snapshot() != json.loads(LOCK.read_text()):
+        raise RuntimeError('Bone baseline verification failed')
+    reference = ROOT.parents[3] / 'BFPn_GPU/fluka_inputs/paper_homogeneous'
+    folders = (
+        ROOT / 'centered_fd_water/water100/angle11/fluka_S',
+        ROOT / 'centered_fd_water/water230/angle11/fluka_S',
+        ROOT / 'centered_fd_bone100/angle11/fluka_S',
+        ROOT / 'centered_fd_bone230/fluka_stopping/angle11/full',
+    )
+
+    def normalized(values):
+        values = np.maximum(values, 0)
+        return values / values.max()
+
+    def r80(x, y):
+        for i in range(int(np.argmax(y)), len(y) - 1):
+            if y[i] >= .8 >= y[i + 1] and y[i] != y[i + 1]:
+                return x[i] + (.8 - y[i]) * (x[i + 1] - x[i]) / (y[i + 1] - y[i])
+        raise ValueError('Missing distal R80')
+
+    # Match the original four-row layout.
+    corrected, axes = plt.subplots(4, 2, figsize=(14, 13.4),
+                                  layout='constrained', squeeze=False)
+    for row, (material, energy, folder) in enumerate(zip(
+            ('water', 'water', 'bone', 'bone'), (100, 230, 100, 230), folders)):
+        assert json.loads((folder / 'status.json').read_text())['complete']
+        d = np.genfromtxt(folder / 'dose_components_audit.csv', delimiter=',', names=True)
+        assert len(d) == 2000
+        for col, component in enumerate(('primary', 'total')):
+            filename = 'idd_primary_output.txt' if component == 'primary' else 'idd_secondary_difference.txt'
+            ref = np.loadtxt(reference / f'{material}_{energy}' / filename)
+            fx, fy = ref[:, 0], normalized(ref[:, 1 if component == 'primary' else 3])
+            raw = d['primary_continuous'] if component == 'primary' else d['primary_material'] + d['secondary_material']
+            x, y = d['depth_cm'], normalized(raw)
+            assert np.isfinite(np.column_stack((x, y))).all()
+            ax = axes[row, col]
+            ax.plot(fx, fy, color='black', ls='--', lw=1.6, label='FLUKA')
+            ax.plot(x, y, color='#007f86' if component == 'primary' else '#d4551b',
+                    lw=1.8, label='NEW-BFPn (11x11, FLUKA S)')
+            difference = np.max(np.abs(y - np.interp(x, fx, fy)))
+            ax.text(.025, .975,
+                    f'Max. difference = {difference:.4f}\nR80 difference = {r80(x, y) - r80(fx, fy):+.3f} cm',
+                    transform=ax.transAxes, va='top', ha='left', fontsize=9,
+                    bbox={'facecolor': 'white', 'edgecolor': '#cfcfcf', 'alpha': .88,
+                          'boxstyle': 'square,pad=.4'})
+            label = 'primary-only (continuous score)' if component == 'primary' else 'primary+secondary'
+            ax.set(title=f'{material.title()} {energy} MeV | {label}', xlim=(0, 10 if energy == 100 else 40),
+                   ylim=(-.02, 1.08), xlabel='Depth (cm)', ylabel='Normalized IDD')
+            ax.grid(alpha=.22)
+            ax.legend(fontsize=9, loc='upper right', framealpha=.92)
+    corrected.savefig(output)
+    plt.close(corrected)
 
 with (ROOT / 'angle11_vs21_measured_errors.csv').open(newline='') as handle:
     source = list(csv.DictReader(handle))
@@ -170,6 +229,8 @@ fd_fig.text(.045, .045,
             fontsize=9.6, color='#4d626b', va='top')
 
 with TemporaryDirectory() as temp:
+    corrected_pdf = Path(temp) / 'corrected_idd.pdf'
+    corrected_idd_page(corrected_pdf)
     table_pdf = Path(temp) / 'table.pdf'
     plan_pdf = Path(temp) / 'delta_plan.pdf'
     fd_pdf = Path(temp) / 'centered_fd.pdf'
@@ -180,9 +241,9 @@ with TemporaryDirectory() as temp:
     fd_fig.savefig(fd_pdf)
     plt.close(fd_fig)
     combined = pymupdf.open()
-    with pymupdf.open(ANGLE21 / 'idd_4cases.pdf') as idd:
-        assert len(idd) == 2
-        combined.insert_pdf(idd, from_page=0, to_page=0)
+    with pymupdf.open(corrected_pdf) as idd:
+        assert len(idd) == 1
+        combined.insert_pdf(idd)
     with pymupdf.open(ANGLE21 / 'uv_total_4x5_zoom.pdf') as uv:
         assert len(uv) == 1
         combined.insert_pdf(uv)
@@ -197,7 +258,7 @@ with TemporaryDirectory() as temp:
         combined.insert_pdf(centered_fd)
     assert len(combined) == 5
     combined.set_metadata({'title': 'Figure 9: IDD, UV dose, angular-grid errors, delta-beam plan, and centered FD trial',
-                           'subject': '21x21 IDD and UV; 11x11 and 21x21 errors; delta-beam plan; bone230 centered FD angular trial'})
+                           'subject': 'Water and bone 11x11 DST-I IDD with FLUKA stopping; historical 21x21 UV and grid errors; delta-beam plan; centered FD trial'})
     combined.save(OUTPUT, garbage=4, deflate=True)
     combined.close()
 print(OUTPUT)

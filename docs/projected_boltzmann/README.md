@@ -48,6 +48,8 @@ mv ../build/algorithm_for_projected_boltzmann_core.pdf ../pdf/
 mv ../build/algorithm_for_projected_boltzmann_full.pdf ../pdf/
 ```
 
+完整报告的独立显示公式按“节号.节内序号”自动编号，正文使用 `\eqref` 引用；节前两个方程使用 `0.1`、`0.2`，阅读导览沿用 `1A` 节前缀。原论文自身的式号保持原样。修改公式后请连续运行两次 XeLaTeX，以更新交叉引用。
+
 完整报告引用的方程图片位于 `../assets/`，不要从源文件目录删除或改名。
 编译产生的 `.aux`、`.log` 和 `.out` 会放在 `build/`，最终 PDF 保存在 `pdf/`。
 

@@ -1,0 +1,308 @@
+--- src/angle_diffusion.cu
++++ src/angle_diffusion.cu
+@@ -13,13 +13,13 @@
+ #include <unordered_map>
+ 
+ struct SineGalerkinGpuData {
+-    double* matrix = nullptr;
+-    double* delta = nullptr;
++    double* transform = nullptr;
++    double* factor = nullptr;
+     int ng = 0;
+     int n = 0;
+     ~SineGalerkinGpuData() {
+-        if (matrix) cudaFree(matrix);
+-        if (delta) cudaFree(delta);
++        if (transform) cudaFree(transform);
++        if (factor) cudaFree(factor);
+     }
+ };
+ 
+@@ -57,27 +57,27 @@
+         throw std::runtime_error("invalid sine Galerkin operator header");
+     }
+     const size_t nangle = static_cast<size_t>(n) * n;
+-    const size_t matrix_count = static_cast<size_t>(header[1]) * nangle * nangle;
+-    const size_t delta_count = static_cast<size_t>(header[1]) * nangle;
+-    std::vector<double> host_matrix(matrix_count);
+-    std::vector<double> host_delta(delta_count);
+-    input.read(reinterpret_cast<char*>(host_matrix.data()),
+-               matrix_count * sizeof(double));
+-    input.read(reinterpret_cast<char*>(host_delta.data()),
+-               delta_count * sizeof(double));
++    const size_t transform_count = static_cast<size_t>(n) * n;
++    const size_t factor_count = static_cast<size_t>(header[1]) * nangle;
++    std::vector<double> host_transform(transform_count);
++    std::vector<double> host_factor(factor_count);
++    input.read(reinterpret_cast<char*>(host_transform.data()),
++               transform_count * sizeof(double));
++    input.read(reinterpret_cast<char*>(host_factor.data()),
++               factor_count * sizeof(double));
+     if (!input) throw std::runtime_error("truncated sine Galerkin operator");
+     auto data = std::make_shared<SineGalerkinGpuData>();
+     data->n = n;
+     data->ng = header[1];
+-    FM_CUDA_CHECK(cudaMalloc(&data->matrix, matrix_count * sizeof(double)));
+-    FM_CUDA_CHECK(cudaMalloc(&data->delta, delta_count * sizeof(double)));
+-    FM_CUDA_CHECK(cudaMemcpy(data->matrix, host_matrix.data(),
+-                             matrix_count * sizeof(double), cudaMemcpyHostToDevice));
+-    FM_CUDA_CHECK(cudaMemcpy(data->delta, host_delta.data(),
+-                             delta_count * sizeof(double), cudaMemcpyHostToDevice));
++    FM_CUDA_CHECK(cudaMalloc(&data->transform, transform_count * sizeof(double)));
++    FM_CUDA_CHECK(cudaMalloc(&data->factor, factor_count * sizeof(double)));
++    FM_CUDA_CHECK(cudaMemcpy(data->transform, host_transform.data(),
++                             transform_count * sizeof(double), cudaMemcpyHostToDevice));
++    FM_CUDA_CHECK(cudaMemcpy(data->factor, host_factor.data(),
++                             factor_count * sizeof(double), cudaMemcpyHostToDevice));
+     sine_cache[key] = data;
+-    std::fprintf(stderr, "CENTERED_FD_DST loaded grid=%dx%d energy=%d matrix_bytes=%zu\n",
+-                 n, n, data->ng, matrix_count * sizeof(double));
++    std::fprintf(stderr, "CENTERED_FD_DST_COMPACT loaded grid=%dx%d energy=%d factor_bytes=%zu\n",
++                 n, n, data->ng, factor_count * sizeof(double));
+     return data;
+ }
+ 
+@@ -155,32 +155,47 @@
+ 
+ __global__ void sineGalerkinAngularStepKernel(
+     double* state,
+-    const double* matrix,
+-    const double* delta,
+-    const double* sqrt_q,
+-    int nangle,
+-    int nyz,
+-    double h2) {
++    const double* transform,
++    const double* factor,
++    int n,
++    int nyz) {
+     const int plane = blockIdx.x;
+-    const int row = threadIdx.x;
++    const int nangle = n * n;
+     const int energy = plane / nyz;
+     const long long base = static_cast<long long>(plane) * nangle;
+-    extern __shared__ double input[];
+-    __shared__ int is_center_delta;
+-    if (row < nangle) {
+-        input[row] = state[base + row];
+-    } else {
+-        input[row] = 0.0;
+-    }
+-    __syncthreads();
+-    if (row < nangle) {
+-        double result = 0.0;
+-        const double* plane_matrix =
+-            matrix + static_cast<long long>(energy) * nangle * nangle;
+-        for (int col = 0; col < nangle; ++col) {
+-            result += plane_matrix[col * nangle + row] * input[col];
+-        }
+-        state[base + row] = result;
++    extern __shared__ double storage[];
++    double* a = storage;
++    double* b = storage + nangle;
++    for (int idx = threadIdx.x; idx < nangle; idx += blockDim.x) {
++        a[idx] = state[base + idx];
++    }
++    __syncthreads();
++    for (int idx = threadIdx.x; idx < nangle; idx += blockDim.x) {
++        const int j = idx / n, i = idx % n;
++        double value = 0.0;
++        for (int k = 0; k < n; ++k) value += transform[i * n + k] * a[j * n + k];
++        b[idx] = value;
++    }
++    __syncthreads();
++    for (int idx = threadIdx.x; idx < nangle; idx += blockDim.x) {
++        const int j = idx / n, i = idx % n;
++        double value = 0.0;
++        for (int k = 0; k < n; ++k) value += transform[j * n + k] * b[k * n + i];
++        a[idx] = value * factor[static_cast<long long>(energy) * nangle + idx];
++    }
++    __syncthreads();
++    for (int idx = threadIdx.x; idx < nangle; idx += blockDim.x) {
++        const int j = idx / n, i = idx % n;
++        double value = 0.0;
++        for (int k = 0; k < n; ++k) value += transform[j * n + k] * a[k * n + i];
++        b[idx] = value;
++    }
++    __syncthreads();
++    for (int idx = threadIdx.x; idx < nangle; idx += blockDim.x) {
++        const int j = idx / n, i = idx % n;
++        double value = 0.0;
++        for (int k = 0; k < n; ++k) value += transform[i * n + k] * b[j * n + k];
++        state[base + idx] = value;
+     }
+ }
+ 
+@@ -353,25 +368,22 @@
+ 
+     extern __shared__ double storage[];
+     double* chi1 = storage;
+-    double* chi2 = chi1 + blockDim.x;
++    double* chi2 = chi1 + n_angle;
+     __shared__ double warp_sums[32];
+ 
+-    if (angle < n_angle) {
++    for (int angle = threadIdx.x; angle < n_angle; angle += blockDim.x) {
+         chi1[angle] = sqrt_q[angle] * F[base + angle];
+         chi2[angle] = sqrt_q[angle] * f_F[base + angle];
+-    } else {
+-        chi1[angle] = 0.0;
+-        chi2[angle] = 0.0;
+     }
+     __syncthreads();
+ 
+     double angular_rate = 0.0;
+-    if (angle < n_angle) {
++    for (int angle = threadIdx.x; angle < n_angle; angle += blockDim.x) {
+         const double diffusion1 = applyDg(chi1, dg_stencil, angle, nom, nmu);
+         const double diffusion2 = applyDg(chi2, dg_stencil, angle, nom, nmu);
+         const double coefficient = 0.5 * density * sigma_tr[energy];
+         const double energy_mid = 0.5 * (energy_faces[energy] + energy_faces[energy + 1]);
+-        angular_rate = coefficient *
++        angular_rate += coefficient *
+             (energy_mid * dg * diffusion1 + dg * dg * diffusion2 / 6.0);
+     }
+     const double plane_rate = blockSum(angular_rate, warp_sums);
+@@ -417,8 +429,8 @@
+         throw std::invalid_argument("invalid angular grid");
+     }
+     const int n_angle = nmu * nom;
+-    if (n_angle > 1024) {
+-        throw std::invalid_argument("one-block PCG requires Nmu*Nom <= 1024");
++    if (n_angle > 4096) {
++        throw std::invalid_argument("compact DST probe supports at most 4096 angular nodes");
+     }
+ 
+     FullMetricAngularGeometry geometry;
+@@ -501,7 +513,7 @@
+     : Nmu(nmu),
+       Nom(nom),
+       n_angle(nmu * nom),
+-      threads_per_plane(nextPowerOfTwo(n_angle)),
++      threads_per_plane(std::min(1024, nextPowerOfTwo(n_angle))),
+       max_iterations(200),
+       relative_tolerance(1.0e-10),
+       cached_du(0.0),
+@@ -513,8 +525,8 @@
+       d_weight(nullptr),
+       d_failure(nullptr),
+       d_energy_moment(nullptr) {
+-    if (n_angle > 1024) {
+-        throw std::invalid_argument("one-block PCG requires Nmu*Nom <= 1024");
++    if (n_angle > 4096) {
++        throw std::invalid_argument("compact DST probe supports at most 4096 angular nodes");
+     }
+ }
+ 
+@@ -610,8 +622,7 @@
+     }
+     FM_CUDA_CHECK(cudaMemsetAsync(d_energy_moment, 0, sizeof(double), stream));
+     const int plane_count = Ng * nyz;
+-    const size_t shared_bytes =
+-        static_cast<size_t>(2) * threads_per_plane * sizeof(double);
++    const size_t shared_bytes = static_cast<size_t>(2) * n_angle * sizeof(double);
+     integratedAngularEnergyMomentKernel<<<
+         plane_count, threads_per_plane, shared_bytes, stream>>>(
+         F, f_F, sigma_tr, energy_faces, d_dg_stencil, d_sqrt_q,
+@@ -647,11 +658,11 @@
+         throw std::runtime_error("centered FD operator parameters differ from bone230 file");
+     }
+     FM_CUDA_CHECK(cudaMemsetAsync(d_failure, 0, sizeof(int), stream));
+-    const size_t shared_bytes = threads_per_plane * sizeof(double);
++    const size_t shared_bytes = static_cast<size_t>(2) * n_angle * sizeof(double);
+     sineGalerkinAngularStepKernel<<<
+         plane_count, threads_per_plane, shared_bytes, stream>>>(
+-        F, sine_galerkin_data->matrix, sine_galerkin_data->delta,
+-        d_sqrt_q, n_angle, nyz, cached_du * cached_dv);
++        F, sine_galerkin_data->transform, sine_galerkin_data->factor,
++        Nom, nyz);
+     FM_CUDA_CHECK(cudaGetLastError());
+ }
+ 
+--- src/bfpm_solver.cu
++++ src/bfpm_solver.cu
+@@ -467,6 +467,9 @@
+     int Ng,
+     int nyz,
+     int NmuNom,
++    int Ny,
++    int Nz,
++    bool trapezoidal_yz,
+     double du,
+     double dv,
+     double dy,
+@@ -486,10 +489,16 @@
+     double sum2 = 0.0;
+     for (long long lane = tid; lane < n_per_E; lane += blockDim.x) {
+         long long idx = base + lane;
+-        const int angle = static_cast<int>(lane % NmuNom);
+-        const double angular_weight = projectedQMinusThreeHalves(angle);
+-        sum1 += (F[idx] + F1[idx]) * angular_weight;
+-        sum2 += (f_F[idx] + f_F1[idx]) * angular_weight;
++        const int spatial = static_cast<int>(lane / NmuNom);
++        const int iy = spatial % (Ny + 1);
++        const int iz = spatial / (Ny + 1);
++        double yz_weight = 1.0;
++        if (trapezoidal_yz) {
++            if (iy == 0 || iy == Ny) yz_weight *= 0.5;
++            if (iz == 0 || iz == Nz) yz_weight *= 0.5;
++        }
++        sum1 += (F[idx] + F1[idx]) * yz_weight;
++        sum2 += (f_F[idx] + f_F1[idx]) * yz_weight;
+     }
+ 
+     shared_psi1[tid] = sum1;
+@@ -2643,7 +2652,8 @@
+         d_ker_e.allocate(grid.Ng * grid.Ng);
+         d_ker_e1.allocate(grid.Ng * grid.Ng);
+         d_ker_e2.allocate(grid.Ng * grid.Ng);
+-        d_ker_v.allocate(grid.Ng * n_angle * n_angle);
++        if (!phys.projected_source_weak_form)
++            d_ker_v.allocate(grid.Ng * n_angle * n_angle);
+         d_ker_v_col_ptr.allocate(grid.Ng * (n_angle + 1));
+     }
+ }
+@@ -2734,9 +2744,13 @@
+         estimated += checkedMul(checkedMul(static_cast<size_t>(grid.Ng), static_cast<size_t>(grid.Ng), "energy kernels"),
+                                 3 * sizeof(double),
+                                 "energy kernel bytes");
+-        estimated += checkedMul(checkedMul(static_cast<size_t>(grid.Ng), n_angle, "angle kernel"),
+-                                checkedMul(n_angle, sizeof(double), "angle kernel bytes"),
+-                                "angle kernel bytes");
++        if (!phys.projected_source_weak_form) {
++            estimated += checkedMul(checkedMul(static_cast<size_t>(grid.Ng), n_angle, "angle kernel"),
++                                    checkedMul(n_angle, sizeof(double), "angle kernel bytes"),
++                                    "angle kernel bytes");
++        }
++        estimated += checkedMul(static_cast<size_t>(grid.Ng), n_angle,
++                                "compact angle factor") * sizeof(double);
+         estimated += checkedMul(static_cast<size_t>(grid.Ng), n_angle, "angle diffusion factor")
+                    * sizeof(cufftDoubleComplex);
+         estimated += checkedMul(static_cast<size_t>(Numerics::MAX_BATCH_SIZE),
+@@ -4030,7 +4044,8 @@
+         }
+     }
+ 
+-    const bool build_dense_angle_kernel = !phys.streaming_full;
++    const bool build_dense_angle_kernel = !phys.streaming_full &&
++                                          !phys.projected_source_weak_form;
+     std::vector<double> h_ker_v;
+     if (build_dense_angle_kernel) {
+         h_ker_v.assign(static_cast<size_t>(grid.Ng) * n_angle * n_angle, 0.0);
+@@ -7271,7 +7286,7 @@
+         d_F.data(), d_f_F.data(),
+         d_F1.data(), d_f_F1.data(),
+         d_energy_moments.data(),
+-        grid.Ng, nyz, n_angle,
++        grid.Ng, nyz, n_angle, grid.Ny, grid.Nz, phys.trapezoidal_yz,
+         grid.du, grid.dv, grid.dy, grid.dz
+     );
+     CUDA_CHECK(cudaGetLastError());
+@@ -8162,6 +8177,7 @@
+ void BFPnSolver::saveEnergyMoments(const std::vector<double>& values,
+                                    const std::string& filename) {
+     std::ofstream out(filename);
++    out << std::setprecision(17);
+     out << "# step x_cm g psi1_integral psi2_integral\n";
+     const size_t per_step = static_cast<size_t>(grid.Ng) * 2;
+     if (per_step == 0) return;

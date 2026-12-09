@@ -1,8 +1,64 @@
 # Figure 9 源码重算核查（2026-11-28）
 
-当前固定基线：[water230 式 (112)+(113) 对照图](eq112_113_weak_reference_secondary/comparison.pdf)。
-基线锁定清单及校验方法见[目录说明](eq112_113_weak_reference_secondary/README.md)。
-后续 water230 结果应使用新目录，并以这份图及其原始剂量 CSV 为对照。
+Water230 均匀角网格11/21/41的完整 IDD 自收敛（2026-12-08）：[结果与图](water230_angle_idd_convergence/README.md)。角网格间的 total 曲线 self MAE/RMSE 从11→21的0.6567/0.7548降至21→41的0.2894/0.3215 pp，拟合有效阶约1.42/1.47；但对 FLUKA 的 total MAE/RMSE 随角网格加密由0.7415/0.9206升至1.5654/1.8020 pp。primary Eq.108 对 FLUKA 则下降，primary continuous 上升。也就是说曲线间自差减小，但参考误差的趋势依分量而不同；不可把二者混为“角网格误差收敛到FLUKA”。
+
+Water230 完整模型的关闭角度步对照（2026-12-08）：[均匀11×11/21×21结果及角度步开启/关闭直接比较](noangle_grid_dose/water230_partial/README.md)。使用原 solver、旧 T、primary+secondary 和横向输运；`--no-angle` 后 primary 的网格误差变化约 `1e−14 pp`，total 增加0.00115/0.00129 pp。角度步开启时对应增加0.55879/0.59528 pp。说明 primary 的网格依赖来自角度步，而 total 在角度步关闭后仍有很小的 secondary/角求积依赖。Water100 的21×21运行已按要求停止于第300步。
+
+对“深度步继续加密是否会让误差回到 FLUKA”的核查：[Water230 depth 1000/2000/4000自收敛与FLUKA误差](water230_depth_energy_order_angle11/dose_vs_fluka/README.md)。同一角度11×11下，计算曲线的相邻自差按约二阶下降；total 对 FLUKA 的 MAE/RMSE 却由0.6333/0.8253升到0.7687/0.9469 pp。点对点 Richardson 外推的固定角度深度极限约为0.769/0.947 pp，与 Nx4000 接近。Nx2000的误差与本次角度步开启11×11精确相同。现有数据支持深度解在收敛到稳定曲线，但该曲线并未收敛到 FLUKA；角度维度的联合极限仍须单独验证。
+
+最新角网格隔离检查（2026-12-08）：[关闭角度 solver 后均匀11×11/21×21的 Water230/Water100 IDD 误差](noangle_primary_grid/README.md)。旧 T、primary-only、无横向输运，四组运行确认角度 solver 调用为0。连续 primary 与 Eq.108、两种 dose 计分下，11→21 的 MAE/RMSE 变化均约为1e−14 pp；初始束流只占中心角节点，ψ积分历史差约1e−15。该结果仅说明关闭角扩散的隔离模型不会因角网格加密而改变，不能外推到完整模型。
+
+√q能量推进核查（2026-12-08）：[生产能量算子的项级和离轴路径对照](offaxis_energy_audit/README.md)。从生产CUDA源码提取S/T/灾变移除算子并单独缩放，齐次关系 `L(√q)=√q L(1)` 最大缩放误差3.77e−14；coalesced/streaming两种GPU布局与CPU独立稀疏直接解差≤3.78e−15。Water100/230固定离轴方向完整ψ历史与轴向`s=√q·x`参考逐步一致，ψ相对L2约1.5e−14–2.9e−14；缓存/非缓存结果逐位一致。因此未发现√q重乘、漏乘或缓存错用。它解释了开角扩散后路径长度如何传到能谱，但角扩散建立的角分布/高阶矩仍待验证。[全能谱对照图](offaxis_energy_audit/same_step_path_identity.png)。
+
+最新角度定位（2026-12-08）：[旧DST／当前PCG、角度模板／度量／√q能量推进的交叉替换](angle_solver_bridge/README.md)。九组完整Water230运行，全部旧T。相同五点角矩阵下PCG与旧DST独立角步相对L2差≤1.373e−11，完整积分ψ在旧文本精度内重合。32.56cm仅恢复√q能量推进即产生ψ₁/ψ₂谱差9.164%/14.795%，接近原旧/新模型9.139%/14.843%；角度模板、度量增量较小。原完整模型逐值回归最大差0。下一步聚焦离轴路径—能谱耦合的独立验证；未发现可直接修复的PCG线性代数bug，不以删除√q替代修复。[对照PDF](angle_solver_bridge/angle_solver_bridge.pdf)。
+
+最新受控实验（2026-12-07）：[Water230 / Water100、11×11 / 21×21、同一 ψ 的两种 dose 计分](dose_formula_matrix_water/README.md)，四组已完成，**全部使用旧 T**。continuous primary 在两种公式下加密后 MAE/RMSE 均上升；仅 dose 的小角近似未消除此现象。原始绝对剂量误差也已保留；不能据此排除两公式共有的计分问题。[完整对照图](dose_formula_matrix_water/idd_comparison.pdf)，不改锁定基线。
+
+最新状态核查（2026-12-07）：[new-bfpn 与 BFPn_GPU 的 ψ₁、ψ₂ 实际对照](cross_project_psi/README.md)。完成五组相同输入/关闭角扩散/旧经验T的完整运行；关闭角扩散时系数差异完全位于旧输出舍入界内，开启角输运后峰前谱差增大。两项目能量子问题一致，角输运和路径耦合仍需单独验证。
+
+继续降低误差（2026-12-07）：[直接对 T*psi 做守恒二阶导数离散及边界对照](product_T_control/README.md)。名义 MAE/RMSE 从 1.6703/1.8473 小幅降至 1.6614/1.8386 pp；半步下保留约 0.01 pp 改善，绝对 MAE 略升，存活率主差仍在。T no-flux 对照几乎无影响；未提升为新基线。
+
+最新修复试验（2026-12-07）：[独立薄层实测 T 输入修正](measured_T_repair/README.md)。五组完整 PCG 对照保持原方程；名义表 MAE/RMSE 为 1.6703/1.8473 pp，步长减半后 1.7087/1.8909 pp，较原 T 对照改善，但与此前自由电子 T 几乎相同，停止数量主差尚未解决，未替换锁定基线。
+
+最新阶段记录（2026-12-07）：[同一 primary 核弹性能损—角度联合历史核查](primary_joint_history/README.md)。
+新增 40 万历史、112,268 次唯一匹配核弹性事件：短实际路径的提前停止由大能损主导；近正常实际路径的峰前停止，能损射程项与路径弯曲项相当。这是历史预算，尚非 PCG 误差的因果比例。
+前序 [primary 事件历史、停止数量及宽域归因](primary_history_attribution/README.md)显示，当前峰区主要是停止/range-out 数量不足；宽域对照不能消除，非弹性移除量已接近。
+前序 [局部系数实测、相对论 T 与角系数单因素对照](local_coefficient_audit/README.md)。
+独立薄层证据支持高能 T 的系统偏差；理论候选将 Water230 primary MAE/RMSE 降至约 1.65/1.82 pp，尚未双双低于 1 pp。
+前序方案与约束见 [2026-12-06 阶段记录](PCG_FLUKA_STATUS_AND_NEXT_STEPS.md)。
+当前主线保持原方程结构，仅按独立数据核查/修正原有系数；新增核弹性能量转移项已按用户要求暂停。
+仅改 sigma_c,t 的多分箱、独立采样及角度/深度加密对照尚未解决误差不递减或稳定双误差低于1pp的问题。
+
+当前固定基线按材料区分：[bone100/bone230 改进计算路径](BONE_BASELINE.md)
+使用 centered FD、弱形式次级源与 FLUKA PBONE \(S(E)\)，均取 11×11；
+[water230 式 (112)+(113) 对照图](eq112_113_weak_reference_secondary/comparison.pdf)
+及其[锁定说明](eq112_113_weak_reference_secondary/README.md)继续用于水材料。
+后续对照应使用对应材料的锁定运行和原始剂量文件，并写入新目录。
+
+Water230 峰值加密与 dose 记账的后续核查见
+[CN/Strang 子步能量账及修复对照](water230_depth_energy_order_angle11/discrete_energy_ledger/README.md)。
+深度 1000/2000 网格的真实 CN 峰区积分几乎不变；此前步末剂量曲线的积分变化
+不能直接解释为沉积能量增加。已修复完整耦合路径中 `--no-spatial-clipping`
+未传给 secondary 的问题，并完成两套网格验证；该修复影响很小，尚未解决
+与 FLUKA 局部沉积计分的物理定义差异。锁定历史基线保留。
+
+角网格如何影响峰高的受控实验见
+[angle solver 与能量耦合机制](water230_angle_peak_mechanism/README.md)。
+关闭横向输运和 secondary 后，11/21/41 网格仍改变 primary 峰高；
+去掉能量输运及匹配计分的显式 `sqrt(q)` 耦合后，这一依赖几乎消失。
+固定能量的独立角扩散实验进一步显示，粗网格对路径长度波动的误差远大于
+平均路径修正的误差。这些是机制对照，不是替换正式物理模型的修复。
+进一步的 [61×61 加密、角域及时间步验证](water230_angle_peak_resolution/README.md)
+显示 41→61 峰高变化缩至 0.153%，角半步仅改变峰高约 0.00256%；
+缩小角域会引入低能宽角尾部损失，不能直接替代角网格加密。
+[中心加密的非均匀角网格实验](water230_angle_peak_nonuniform/README.md)
+已同步重建 Q1 刚度、节点质量、能量几何因子和剂量权重；
+强中心加密的 41→61 峰高变化缩至约 0.0203%，宽角域保留。
+当前实现仍限于 primary-only、无横向输运的隔离机制验证。
+后续已完成 [41×41中心加密的完整pri/sec模型](water230_nonuniform_full_angle41/README.md)，
+包括横向输运、次级源面积适配和完整0–40 cm IDD。
+Total MAE/RMSE为1.6642/1.9081 pp，较历史均匀41的1.5654/1.8020 pp略增；
+中心加密改善角离散，但没有解决FLUKA偏差。
 
 最新 water230 式(112)+(113)的完整受控对照见
 [源表与弱投影核查](fixed_score_investigation/README.md) 和
