@@ -10,10 +10,22 @@ from spherical_solver import SphericalSolver
 from spherical_scoring import ab_bin_fractions
 
 
+def small_sphere(**kwargs):
+    kwargs.setdefault('radius',2)
+    return SphereGeometry(**kwargs)
+
+
 class SphereTests(unittest.TestCase):
+    def test_default_domain_retains_40cm_depth(self):
+        geometry=SphereGeometry()
+        self.assertEqual(geometry.radius,20)
+        self.assertAlmostEqual(geometry.chord_length,40)
+        upper=SphereGeometry(tilt_deg=-5)
+        np.testing.assert_allclose(upper.to_world([upper.chord_length,0,0]),[20,0,0],atol=1e-14)
+
     def test_geometry_and_both_signs(self):
         for tilt in (0,5,-5):
-            g=SphereGeometry(tilt_deg=tilt)
+            g=small_sphere(tilt_deg=tilt)
             np.testing.assert_allclose(g.rotation.T@g.rotation,np.eye(3),atol=3e-16)
             self.assertAlmostEqual(np.linalg.det(g.rotation),1)
             self.assertAlmostEqual(np.linalg.norm(g.source),2)
@@ -25,13 +37,15 @@ class SphereTests(unittest.TestCase):
             self.assertAlmostEqual(entry,0)
             self.assertAlmostEqual(exit,4*np.cos(np.deg2rad(tilt)))
             self.assertAlmostEqual(np.linalg.norm(g.to_world([exit,0,0])),2)
-        np.testing.assert_allclose(SphereGeometry().to_world([2,0,0]),0,atol=1e-15)
-        self.assertAlmostEqual(SphereGeometry().ab_depth([0,0,0]),2*(1-np.cos(np.deg2rad(10))))
+        np.testing.assert_allclose(small_sphere().to_world([2,0,0]),0,atol=1e-15)
+        upper=small_sphere(tilt_deg=-5)
+        np.testing.assert_allclose(upper.to_world([upper.chord_length,0,0]),[2,0,0],atol=1e-15)
+        self.assertAlmostEqual(small_sphere().ab_depth([0,0,0]),2*(1-np.cos(np.deg2rad(10))))
 
     def test_angular_coordinates_round_trip(self):
         slopes=np.random.default_rng(12).normal(size=(20,2))
         for tilt in (0,5,-5):
-            geometry=SphereGeometry(tilt_deg=tilt)
+            geometry=small_sphere(tilt_deg=tilt)
             world=geometry.direction_to_world(slopes)
             np.testing.assert_allclose(np.linalg.norm(world,axis=1),1,atol=3e-16)
             np.testing.assert_allclose(geometry.direction_to_slopes(world),slopes,atol=1e-15)
@@ -40,13 +54,13 @@ class SphereTests(unittest.TestCase):
 
     def test_invalid_geometry_and_ray(self):
         for kwargs in ({'radius':0},{'radius':float('nan')},{'tilt_deg':90}):
-            with self.assertRaises(ValueError):SphereGeometry(**kwargs)
-        with self.assertRaises(ValueError):SphereGeometry().ray_interval([0,0,0],[0,0,0])
-        entry,exit=SphereGeometry().ray_interval([0,3,0],[1,0,0])
+            with self.assertRaises(ValueError):small_sphere(**kwargs)
+        with self.assertRaises(ValueError):small_sphere().ray_interval([0,0,0],[0,0,0])
+        entry,exit=small_sphere().ray_interval([0,3,0],[1,0,0])
         self.assertTrue(np.isnan(entry) and np.isnan(exit))
 
     def solver(self,tilt=0,nx=20):
-        geometry=SphereGeometry(tilt_deg=tilt)
+        geometry=small_sphere(tilt_deg=tilt)
         grid=Grid(nx=nx,ny=3,nz=3,ng=8,nu=3,nv=3,lx=geometry.march_length,
                   ly=2*(2+abs(geometry.center_local[1])),lz=4,emax=80)
         return SphericalSolver(grid,'water',60,geometry=geometry,sigma_table_root=None)
@@ -81,17 +95,17 @@ class SphereTests(unittest.TestCase):
     def test_radial_rotation_preserves_local_transport(self):
         first=self.solver(0,8)
         second=self.solver(0,8)
-        second.geometry=SphereGeometry(source_angle_deg=60)
+        second.geometry=small_sphere(source_angle_deg=60)
         for _ in range(4):
             first.advance()
             second.advance()
         np.testing.assert_allclose(first.primary,second.primary,rtol=1e-12,atol=1e-12)
 
     def test_projected_cell_overlap_is_analytic_and_conservative(self):
-        axial=SphereGeometry(source_angle_deg=0)
+        axial=small_sphere(source_angle_deg=0)
         fractions=ab_bin_fractions(axial,1,2,[0],1,[0,1,1.5,2,4])
         np.testing.assert_allclose(fractions,[[0,.5,.5,0]],atol=1e-14)
-        diagonal=SphereGeometry(source_angle_deg=45)
+        diagonal=small_sphere(source_angle_deg=45)
         width=1/np.sqrt(2)
         center=diagonal.ab_depth([1.5,0,0])
         edges=center+width*np.linspace(-1,1,5)

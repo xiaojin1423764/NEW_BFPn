@@ -12,7 +12,8 @@ class ScoringWorkflowTests(unittest.TestCase):
         # A finite first plane and an empty terminal plane. The terminal plane
         # has no spatial CSV rows, but remains present in the original IDD.
         (root/'sphere_dose_planes.csv').write_text(
-            's_cm,y_cm,z_cm,primary_area_dose,total_area_dose\n2,0,0,3,4\n')
+            's_cm,y_cm,z_cm,primary_area_dose,total_area_dose\n'
+            '2,0,-0.5,1,1.5\n2,0,0.5,2,2.5\n')
         np.savetxt(root/'idd_output.txt',[[2,3],[4,0]],header='x_cm value')
         np.savetxt(root/'idd_total_output.txt',[[2,4],[4,0]],header='x_cm value')
 
@@ -20,7 +21,7 @@ class ScoringWorkflowTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             self.setup_files(root)
-            g=SphereGeometry(source_angle_deg=0)
+            g=SphereGeometry(radius=2,source_angle_deg=0)
             result=remap(root,g,2,2,1)
             self.assertAlmostEqual(result['primary_integral'],6)
             self.assertAlmostEqual(result['total_integral'],8)
@@ -38,6 +39,6 @@ class ScoringWorkflowTests(unittest.TestCase):
             self.setup_files(root)
             np.savetxt(root/'idd_output.txt',[[2,30],[4,0]])
             with self.assertRaisesRegex(ValueError,'Plane integral'):
-                remap(root,SphereGeometry(source_angle_deg=0),2,2,1)
+                remap(root,SphereGeometry(radius=2,source_angle_deg=0),2,2,1)
 
 if __name__=='__main__':unittest.main()

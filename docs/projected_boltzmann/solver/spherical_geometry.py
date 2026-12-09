@@ -10,7 +10,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class SphereGeometry:
-    radius: float = 2.0
+    radius: float = 20.0
     source_angle_deg: float = 10.0
     tilt_deg: float = 0.0
 

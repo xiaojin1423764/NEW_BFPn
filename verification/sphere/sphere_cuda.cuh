@@ -21,7 +21,7 @@ inline const Geometry& geometry() {
             return value;
         };
         Geometry v{};
-        v.radius = read("BFPN_SPHERE_RADIUS", 2.0);
+        v.radius = read("BFPN_SPHERE_RADIUS", 20.0);
         v.source_angle = read("BFPN_SPHERE_SOURCE_DEG", 10.0);
         v.tilt = read("BFPN_SPHERE_TILT_DEG", 0.0);
         if (v.radius <= 0 || std::abs(v.tilt) >= 90)

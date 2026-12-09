@@ -28,6 +28,9 @@ def remap(folder, geometry, bins, expected_steps=None, dy=None):
     # It still contributes a zero plane, and is present in the solver IDD.
     if expected_steps is not None and np.any(rows[:,0]>depths[-1]*(1+1e-12)):
         raise ValueError('Unexpected depth in spherical dose history')
+    if np.any(np.diff(rows[:,0])<0):
+        raise ValueError('Dose planes must be ordered by beam depth')
+    row_depths, row_starts, row_counts=np.unique(rows[:,0],return_index=True,return_counts=True)
     previous=0.0
     if dy is None:
         unique_y=np.unique(rows[:,1])
@@ -38,15 +41,24 @@ def remap(folder, geometry, bins, expected_steps=None, dy=None):
         writer=csv.writer(handle)
         writer.writerow(['s_cm','X_cm','Y_cm','Z_cm','AB_depth_cm','primary_area_dose','total_area_dose'])
         for s in depths:
-            slab=rows[np.isclose(rows[:,0],s,rtol=1e-12,atol=1e-14)]
+            position=np.searchsorted(row_depths,s)
+            choices=[i for i in (position-1,position) if 0<=i<len(row_depths)
+                     and np.isclose(row_depths[i],s,rtol=1e-12,atol=1e-14)]
+            if choices:
+                i=choices[0]
+                slab=rows[row_starts[i]:row_starts[i]+row_counts[i]]
+            else:
+                slab=rows[:0]
             local=np.column_stack((slab[:,0],slab[:,1],slab[:,2]))
             xyz=geometry.to_world(local)
             if not np.all(geometry.contains(local)):
                 raise ValueError('Dose outside sphere')
             ab=xyz[:,0]+geometry.radius
-            fractions=ab_bin_fractions(geometry,previous,s,slab[:,1],dy,edges)
+            unique_y,y_index=np.unique(slab[:,1],return_inverse=True)
+            fractions=ab_bin_fractions(geometry,previous,s,unique_y,dy,edges)
             for channel in range(2):
-                scores[channel]+=fractions.T@(slab[:,3+channel]*(s-previous))/np.diff(edges)
+                area_dose=np.bincount(y_index,weights=slab[:,3+channel],minlength=len(unique_y))
+                scores[channel]+=fractions.T@(area_dose*(s-previous))/np.diff(edges)
             beam.append([s,*slab[:,3:5].sum(axis=0)])
             writer.writerows(np.column_stack((slab[:,0],xyz,ab,slab[:,3:5])))
             previous=s
@@ -108,18 +120,19 @@ def main():
     p.add_argument('--binary',type=Path,default=HERE/'build-cuda/build/bfp_full_metric_solver')
     p.add_argument('--output',type=Path,default=HERE/'results/cuda')
     p.add_argument('--incidence',choices=['both','radial','tilted'],default='both')
-    p.add_argument('--radius',type=float,default=2)
+    p.add_argument('--radius',type=float,default=20)
     p.add_argument('--source-angle-deg',type=float,default=10)
-    p.add_argument('--tilt-deg',type=float,default=5)
+    p.add_argument('--tilt-deg',type=float,default=-5)
     p.add_argument('--energy',type=float,default=230)
     p.add_argument('--material',choices=['water','bone'],default='water')
-    p.add_argument('--nx',type=int,default=400)
+    p.add_argument('--nx',type=int,default=2000)
     p.add_argument('--ny',type=int,default=32)
     p.add_argument('--nz',type=int,default=32)
     p.add_argument('--ng',type=int,default=500)
     p.add_argument('--angles',type=int,default=11)
     p.add_argument('--primary-only',action='store_true')
     p.add_argument('--dry-run',action='store_true')
+    p.add_argument('--preview',action='store_true',help='Label these results as a grid preview')
     args=p.parse_args()
     if min(args.nx,args.ny,args.nz,args.ng,args.angles)<=0 or args.ny%2 or args.nz%2 or not args.angles%2:
         p.error('positive counts required, Ny/Nz even and angular count odd')
@@ -141,7 +154,7 @@ def main():
         inputs=[Path(cmd[cmd.index('--stopping-table')+1])]
         for flag in ('--data','--secondary-data'):
             inputs.extend(p for p in Path(cmd[cmd.index(flag)+1]).glob('*.txt') if p.name!='README.txt')
-        manifest=dict(command=cmd,geometry=geometry.metadata(),status='running',material=args.material,
+        manifest=dict(command=cmd,geometry=geometry.metadata(),status='running',material=args.material,preview=args.preview,
                       runner_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                       scoring_sha256=hashlib.sha256((ROOT/'docs/projected_boltzmann/solver/spherical_scoring.py').read_bytes()).hexdigest(),
                       binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),

@@ -23,18 +23,33 @@ def main():
         data=json.loads((folder/'geometry.json').read_text())
         g=SphereGeometry(data['radius_cm'],data['source_angle_deg'],data['tilt_deg'])
         line=g.to_world(np.column_stack((np.linspace(0,g.chord_length,100),np.zeros((100,2)))))
-        geo.plot(line[:,0],line[:,1],color=color,label=f'{case}: tilt {g.tilt_deg:g}°')
+        side='above radial' if g.tilt_deg<0 else 'below radial'
+        label='radial: 0°' if g.tilt_deg==0 else f'tilted: {abs(g.tilt_deg):g}° ({side})'
+        geo.plot(line[:,0],line[:,1],color=color,label=label)
+        geo.annotate('',xy=line[55,:2],xytext=line[40,:2],
+                     arrowprops=dict(arrowstyle='->',color=color,lw=1.8))
         geo.scatter(*g.source[:2],color='black',s=25)
         values=np.loadtxt(folder/'idd_total_output.txt')
         dose.plot(values[:,0],values[:,1],color=color,label=case)
+    manifest_path=args.directory/'tilted/run_manifest.json'
+    if manifest_path.exists():
+        manifest=json.loads(manifest_path.read_text())
+        command=manifest['command']
+        value=lambda flag: command[command.index(flag)+1]
+        label='PREVIEW — ' if manifest.get('preview') else ''
+        fig.suptitle(f"{label}R = {g.radius:g} cm | {value('--material')} {value('--energy')} MeV | "
+                     f"Nx={command[1]}, Ny={value('--ny')}, Ng={value('--ng')}, angles={value('--nmu')}²",fontsize=11)
     angle=np.linspace(0,2*np.pi,500)
     geo.plot(g.radius*np.cos(angle),g.radius*np.sin(angle),'k',lw=1)
     geo.plot([-g.radius,g.radius],[0,0],'k--',lw=.8)
     for label,point in [('A',(-g.radius,0)),('B',(g.radius,0)),('O',(0,0)),('C',g.source[:2])]:
-        geo.annotate(label,point,xytext=(4,6),textcoords='offset points')
+        offset=(-15,-18) if label=='O' else (4,6)
+        geo.annotate(label,point,xytext=offset,textcoords='offset points')
+    geo.scatter(0,0,color='black',s=12,zorder=5)
     geo.set(xlabel='X (cm)',ylabel='Y (cm)',title='Great circle Z=0',aspect='equal')
     dose.set(xlabel='Depth along A → B (cm)',ylabel='Integrated dose (original solver units)',
              title='Sphere: total primary + secondary')
+    dose.set_xlim(0,2*g.radius)
     for ax in (geo,dose):ax.grid(alpha=.2);ax.legend()
     fig.savefig(args.directory/'sphere_comparison.png',dpi=180)
     fig.savefig(args.directory/'sphere_comparison.pdf')

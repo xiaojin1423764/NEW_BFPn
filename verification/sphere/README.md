@@ -7,10 +7,10 @@ CUDA 采用独立生成目录，原始角度、能量和次级源算子继续复
 
 ## 几何与坐标
 
-长度沿用项目的 **cm**。半径 `R=2`，球心 `O=(0,0,0)`，
+长度沿用项目的 **cm**。半径 `R=20`，球心 `O=(0,0,0)`，
 `A=(-R,0,0)`、`B=(R,0,0)`。大圆取 `Z=0`；各向同性、均匀材料下可整体旋转到任意大圆。
 
-令 `alpha=10°`，`delta=0°`（指向圆心）或 `+5°`（向 A 一侧偏转）：
+令 `alpha=10°`，`delta=0°`（指向圆心）或 `-5°`（图中在径向入射蓝线的上方）：
 
 ```text
 C = (-R cos(alpha), R sin(alpha), 0)
@@ -31,13 +31,14 @@ Omega_world = (e_s + u e_y + v e_z) / sqrt(1+u²+v²)
 ```
 
 计算推进到 `s_max=R(1+cos(delta))`，覆盖球体在束流方向的所有前向截面。
-中心射线的真实离开位置为 `s_exit=2R cos(delta)`：径向 4 cm、斜入射
-3.984778792 cm。斜入射离开后，其他散射射线仍可能在球内，因此不在
+中心射线的真实离开位置为 `s_exit=2R cos(delta)`：径向 40 cm、斜入射
+39.847787924 cm。斜入射离开后，其他散射射线仍可能在球内，因此不在
 中心射线的离开位置直接截断整个计算。
 
 源为球面 C 上的空间点源、沿 `e_s` 的方向 delta，保留原能量谱。
 CUDA 横向采用含中心节点的偶数区间数；CPU 有限体积采用奇数单元数。
-`--tilt-deg -5` 可运行反方向对照，默认 `+5` 为本次确认的定义。
+默认 `--tilt-deg -5`：相对 C→O 向上偏转 5°，入射方向位于蓝色径向线的上方。
+`--tilt-deg 5` 可运行下方入射的对照。
 
 ## CUDA：完整 primary + secondary
 
@@ -46,7 +47,7 @@ CUDA 横向采用含中心节点的偶数区间数；CPU 有限体积采用奇�
 ```bash
 python3 verification/sphere/build_sphere.py
 verification/figure9/venv/bin/python verification/sphere/run_sphere.py \
-  --nx 400 --ny 32 --nz 32 --angles 11 --ng 500 \
+  --radius 20 --nx 2000 --ny 32 --nz 32 --angles 11 --ng 500 \
   --energy 100 --output verification/sphere/results/water100
 verification/figure9/venv/bin/python verification/sphere/plot_sphere.py \
   verification/sphere/results/water100
@@ -81,12 +82,32 @@ AB 结果由每层局部剂量乘 `ds`，对每个笛卡尔单元在 `X+R` 方�
 CUDA 使用与原求解器相同的 Eq.112/113 离散能量泛函生成空间剂量，
 保留全部度量权重，再核对每层空间积分与原求解器 IDD 的一致性。
 
+## 本轮 40 cm 图与网格
+
+默认半径已从 2 cm 改为 20 cm；默认深度步数从 400 改为 2000，
+径向步长为 0.02 cm，斜入射步长约 0.019962 cm。
+`results/water100-full/sphere_comparison.pdf` 是明确标注 PREVIEW 的新几何图，
+采用 2000 深度步、24×24 横向区间、128 能群、5×5 角网格，包含初级和次级粒子。
+旧 R=2 cm 数据另存于 `results/water100-radius2-archive/`。
+
+```bash
+verification/figure9/venv/bin/python verification/sphere/run_sphere.py \
+  --radius 20 --nx 2000 --ny 24 --nz 24 --ng 128 --angles 5 \
+  --energy 100 --preview --output verification/sphere/results/water100-preview-new
+```
+
+预览图仅供检查新的几何与剂量曲线。半径放大 10 倍后，相同横向节点数的
+实际横向步长也放大 10 倍；要保持旧 24×24 网格的横向步长，需约
+240×240 横向区间，500 能群、11×11 角度下仅九个主状态数组就约 253 GB，
+超过当前单卡显存。因此本轮没有宣称保留旧横向精度或通过网格收敛；
+精细研究需要另行优化空间网格或内存布局。默认正式配置仍为 500 能群、11×11 角度。
+
 ## CPU 参考及验证
 
 ```bash
 OPENBLAS_NUM_THREADS=1 verification/figure9/venv/bin/python \
   docs/projected_boltzmann/solver/spherical_solver.py \
-  --nx 200 --ny 15 --nz 15 --nu 9 --nv 9 \
+  --radius 20 --nx 2000 --ny 15 --nz 15 --nu 9 --nv 9 \
   --output verification/sphere/results/cpu
 OPENBLAS_NUM_THREADS=1 verification/figure9/venv/bin/python -m unittest discover \
   -s docs/projected_boltzmann/solver -p 'test_*solver.py' -v
