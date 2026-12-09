@@ -136,3 +136,27 @@ lite、energy-only、额外深度子步和特殊计分开关，避免选项静�
 独立构建器对所有修改锚点计数并在源码不匹配时报错。
 沿用原方程相对入射轴的前向半球投影，不增加后向输运物理项。
 目前完成的是几何实现和数值验证；尚未做球体 FLUKA 校验或精度收敛认定。
+
+## FLUKA 球体参考
+
+本轮结果摘要见 [FLUKA_REFERENCE.md](FLUKA_REFERENCE.md)。
+
+本机 FLUKA 4-5.2 可直接重跑相同几何的独立参考：
+
+```bash
+verification/figure9/venv/bin/python verification/sphere/fluka_reference.py \
+  --histories 50000 --cycles 4 --output verification/sphere/results/fluka-water100-new
+verification/figure9/venv/bin/python verification/sphere/compare_fluka.py \
+  --fluka verification/sphere/results/fluka-water100-new
+verification/figure9/venv/bin/python verification/sphere/plot_sphere.py \
+  verification/sphere/results/water100-full \
+  --fluka verification/sphere/results/fluka-water100-new
+```
+
+已完成的 20 万历史/方向参考位于 `results/fluka-water100/`，包括 FLUKA 原始输入、
+逐批输出、随机数状态、合并统计及 `comparison_metrics.json`。
+详见该目录 `README.md`。参考以 AB 深度直接计分，2000 个箱、0.02 cm 箱宽；
+总剂量、全部质子和 BEAMPART 分开记录，不把这些物种定义混为一谈。
+原始 USRBIN 为 GeV/g/入射粒子，乘 40×40 cm² 及 1000 后与现有 IDD 使用相同单位。
+FLUKA 的高斯动量宽度对应标称能量标准差 1 MeV；并非严格高斯动能。
+当前 BFP 预览没有网格收敛，保留其负欠冲；与参考的差不能直接归因于某一个物理项。

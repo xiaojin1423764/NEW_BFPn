@@ -16,6 +16,7 @@ from spherical_geometry import SphereGeometry
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('directory',type=Path)
+    p.add_argument('--fluka',type=Path,help='Optional independent FLUKA reference directory')
     args=p.parse_args()
     fig,(geo,dose)=plt.subplots(1,2,figsize=(12,5),layout='constrained')
     for case,color in [('radial','C0'),('tilted','C1')]:
@@ -30,7 +31,10 @@ def main():
                      arrowprops=dict(arrowstyle='->',color=color,lw=1.8))
         geo.scatter(*g.source[:2],color='black',s=25)
         values=np.loadtxt(folder/'idd_total_output.txt')
-        dose.plot(values[:,0],values[:,1],color=color,label=case)
+        dose.plot(values[:,0],values[:,1],color=color,label=('BFP '+case) if args.fluka else case)
+        if args.fluka:
+            reference=np.loadtxt(args.fluka/case/'idd_total.csv',delimiter=',')
+            dose.plot(reference[:,0],reference[:,1],color=color,ls='--',label='FLUKA '+case)
     manifest_path=args.directory/'tilted/run_manifest.json'
     if manifest_path.exists():
         manifest=json.loads(manifest_path.read_text())
@@ -49,6 +53,9 @@ def main():
     geo.set(xlabel='X (cm)',ylabel='Y (cm)',title='Great circle Z=0',aspect='equal')
     dose.set(xlabel='Depth along A → B (cm)',ylabel='Integrated dose (original solver units)',
              title='Sphere: total primary + secondary')
+    if args.fluka:
+        dose.set_title('BFP preview / FLUKA all-particle dose')
+        dose.set_ylabel('IDD (MeV cm²/g per incident proton)')
     dose.set_xlim(0,2*g.radius)
     for ax in (geo,dose):ax.grid(alpha=.2);ax.legend()
     fig.savefig(args.directory/'sphere_comparison.png',dpi=180)
