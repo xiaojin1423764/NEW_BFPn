@@ -1,5 +1,12 @@
 # Figure 9 源码重算核查（2026-11-28）
 
+当前项目基线：[长方体初级 σ101 + 匹配的直接 101 次级质子源](CUBOID_BASELINE.md)。本页下方的旧 PCG、骨材料对照和其他方案保留为历史实验。
+
+长方体方程逐项核查与修复（2026-12-10）：[核查报告及新构建入口](CUBOID_EQUATION_AUDIT.md)。
+统一修复 PCG 共享内存竞争、secondary 截负选项、弱源最高输入群遗漏及横向 CFL 子循环；
+S/T/loss、源投影、横向/角度输运与 Eq.10.8/10.9 dose 的独立测试通过。
+历史源码与结果保留；后续计算使用报告中的新构建，不能据此宣称历史曲线已重算。
+
 Water230 均匀角网格11/21/41的完整 IDD 自收敛（2026-12-08）：[结果与图](water230_angle_idd_convergence/README.md)。角网格间的 total 曲线 self MAE/RMSE 从11→21的0.6567/0.7548降至21→41的0.2894/0.3215 pp，拟合有效阶约1.42/1.47；但对 FLUKA 的 total MAE/RMSE 随角网格加密由0.7415/0.9206升至1.5654/1.8020 pp。primary Eq.108 对 FLUKA 则下降，primary continuous 上升。也就是说曲线间自差减小，但参考误差的趋势依分量而不同；不可把二者混为“角网格误差收敛到FLUKA”。
 
 Water230 完整模型的关闭角度步对照（2026-12-08）：[均匀11×11/21×21结果及角度步开启/关闭直接比较](noangle_grid_dose/water230_partial/README.md)。使用原 solver、旧 T、primary+secondary 和横向输运；`--no-angle` 后 primary 的网格误差变化约 `1e−14 pp`，total 增加0.00115/0.00129 pp。角度步开启时对应增加0.55879/0.59528 pp。说明 primary 的网格依赖来自角度步，而 total 在角度步关闭后仍有很小的 secondary/角求积依赖。Water100 的21×21运行已按要求停止于第300步。

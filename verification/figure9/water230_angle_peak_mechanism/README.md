@@ -1,5 +1,7 @@
 # Water230: how the angle solver changes the Bragg peak
 
+[Latest coupled 11×11/21×21 peak budget: stopping, spectrum and crossing count](full_joint_attribution.md).
+
 Isolated runs use original primary energy/S/T/loss and Q1/CN/PCG angle implementation, Nx2000 Ng500. Transverse transport and secondary are disabled; Ny=Nz=1, lateral initial state normalized. No physical inputs are fitted.
 Flat-energy control replaces explicit sqrt(q) in primary energy evolution AND matching material score by 1. Full angular metric, J quadrature and angular solver remain unchanged. This is a mechanism control, not a physical correction.
 The no-angle controls retain the same discretized central incident beam. The angle-substep control uses two dt/2 CN angle updates within each unchanged outer depth step.

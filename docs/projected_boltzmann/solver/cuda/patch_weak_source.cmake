@@ -76,6 +76,21 @@ set(weak_builder [=[    if (phys.projected_source_weak_form) {
 set(builder_anchor "    if (!phys.secondary_source_q1_kernel_path.empty()) {")
 string(REPLACE "${builder_anchor}" "${weak_builder}\n${builder_anchor}" bfp_text "${bfp_text}")
 
+# Weak energy projection permits the highest input group to scatter into
+# itself or lower groups. The legacy source discarded its angular row.
+string(REPLACE
+ "    double max_angular_closure_error = 0.0;\n    for (int ek = 0; ek < grid.Ng - 1; ++ek) {"
+ "    double max_angular_closure_error = 0.0;\n    for (int ek = 0; ek < grid.Ng - (phys.projected_source_weak_form ? 0 : 1); ++ek) {"
+ bfp_text "${bfp_text}")
+string(REPLACE
+ "            const double source_dg = grid.Lg / source_groups;\n            for (int ek = 0; ek < grid.Ng - 1; ++ek) {"
+ "            const double source_dg = grid.Lg / source_groups;\n            for (int ek = 0; ek < grid.Ng - (phys.projected_source_weak_form ? 0 : 1); ++ek) {"
+ bfp_text "${bfp_text}")
+string(REPLACE
+ "    if (!has_explicit_angle_kernel) {\n        const size_t last_ptr_base"
+ "    if (!has_explicit_angle_kernel && !phys.projected_source_weak_form) {\n        const size_t last_ptr_base"
+ bfp_text "${bfp_text}")
+
 set(main "${GENERATED_PROJECT}/src/main.cu")
 set(header "${GENERATED_PROJECT}/src/bfpm_solver.cuh")
 file(READ "${main}" main_text)

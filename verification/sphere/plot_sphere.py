@@ -40,9 +40,15 @@ def main():
         manifest=json.loads(manifest_path.read_text())
         command=manifest['command']
         value=lambda flag: command[command.index(flag)+1]
+        reference_sigma=(json.loads((args.fluka/'tilted/run_manifest.json').read_text())['beam'].get('sigma_yz_cm',0)
+                         if args.fluka else None)
         label='PREVIEW — ' if manifest.get('preview') else ''
         fig.suptitle(f"{label}R = {g.radius:g} cm | {value('--material')} {value('--energy')} MeV | "
-                     f"Nx={command[1]}, Ny={value('--ny')}, Ng={value('--ng')}, angles={value('--nmu')}²",fontsize=11)
+                     f"Nx={command[1]}, Ny={value('--ny')}, Ng={value('--ng')}, angles={value('--nmu')}²\n"
+                     f"BFP sigma_yz={value('--sigma-yz')} cm"+
+                     (f'; FLUKA sigma_yz={reference_sigma:g} cm'+
+                      (' (different sources)' if abs(float(value('--sigma-yz'))-reference_sigma)>1e-5 else '')
+                      if args.fluka else ''),fontsize=11)
     angle=np.linspace(0,2*np.pi,500)
     geo.plot(g.radius*np.cos(angle),g.radius*np.sin(angle),'k',lw=1)
     geo.plot([-g.radius,g.radius],[0,0],'k--',lw=.8)

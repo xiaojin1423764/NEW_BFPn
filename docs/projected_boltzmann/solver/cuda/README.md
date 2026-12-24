@@ -37,8 +37,9 @@ against a manufactured solution of the full variable-metric operator. Running
 without `--host-only` additionally launches a batched PCG-CN smoke test when a
 CUDA device is accessible.
 
-The current environment exposes CUDA 13 compilation but blocks GPU/NVML
-access, so only compilation and host numerical verification can run here.
+The December 2026 cuboid audit used CUDA 12.8 and an RTX 5080 for host and GPU
+checks. See [the term-by-term audit](../../../../verification/figure9/CUBOID_EQUATION_AUDIT.md)
+for the tested build, source projection, dose convention, and remaining limits.
 
 ## Build the complete equation solver
 
@@ -69,6 +70,18 @@ their paper-specific caches and diagnostics are not yet fully projected. Its
 Strang sequence then uses the report's P1-DG/SIPG/CN energy step, MUSCL transport,
 full Q1 metric angle step, endpoint-centered first-scatter source, and projected
 IDD quadrature.
+
+The explicit MUSCL–Heun transverse step automatically subcycles to
+`h * max(|u|/dy + |v|/dz) <= 0.45`. This preserves the outer Strang step.
+Velocity geometry is cached and must remain immutable for a solver instance.
+The experimental transverse CN option is unchanged.
+
+Use `--projected-source-weak-form` for the incoming-energy weak projection.
+It retains both input DG modes, permits self-bin transfer, and includes all
+available input angular rows, including the highest group. The output source
+still uses the documented Remark 1 approximation `Q2=0`. This does not discard
+the input slope. The material IDD of Eq.10.8/10.9 retains catastrophic loss in
+both populations; source-energy adjustments are separate diagnostic options.
 
 `--no-spatial-clipping` disables spatial positivity clipping for both primary
 and secondary mean coefficients. The integrated overlay fixes the original

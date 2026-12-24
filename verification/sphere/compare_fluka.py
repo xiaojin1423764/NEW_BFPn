@@ -20,12 +20,20 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--solver',type=Path,default=HERE/'results/water100-full')
     p.add_argument('--fluka',type=Path,default=HERE/'results/fluka-water100')
+    p.add_argument('--report-dir',type=Path,help='Save metrics/report here instead of modifying the reference directory')
     args=p.parse_args()
+    report_dir=args.report_dir or args.fluka
+    report_dir.mkdir(parents=True,exist_ok=True)
     fig,axes=plt.subplots(2,2,figsize=(12,8),layout='constrained')
     metrics={}
     for row,case in enumerate(['radial','tilted']):
         solver=args.solver/case;reference=args.fluka/case
+        run=json.loads((solver/'run_manifest.json').read_text())
+        command=run['command']
+        value=lambda flag:command[command.index(flag)+1]
+        grid_label=f"Nx={command[1]}, Ny={value('--ny')}, Nz={value('--nz')}, Ng={value('--ng')}, angles={value('--nmu')}x{value('--nom')}"
         meta=json.loads((reference/'run_manifest.json').read_text())
+        same_spatial_source=abs(float(value('--sigma-yz'))-meta['beam'].get('sigma_yz_cm',0))<=1e-5
         bfp=np.loadtxt(solver/'idd_total_output.txt')
         fluka=np.loadtxt(reference/'idd_total.csv',delimiter=',')
         protons=np.loadtxt(reference/'idd_all_protons.csv',delimiter=',')
@@ -35,7 +43,8 @@ def main():
         y=np.interp(x,bfp[:,0],bfp[:,1])
         ymax=float(y.max());fmax=float(fluka[:,1].max())
         error=100*(y/ymax-fluka[:,1]/fmax)
-        entry=dict(histories=meta['total_histories'],bfp_peak=peak(bfp),fluka_peak=peak(fluka),
+        entry=dict(histories=meta['total_histories'],same_spatial_source=same_spatial_source,
+            bfp_peak=peak(bfp),fluka_peak=peak(fluka),
             peak_position_difference_mm=10*(peak(bfp)['depth_cm']-peak(fluka)['depth_cm']),
             bfp_integrated_dose=float(bfp[:,1].sum()*step),
             fluka_integrated_dose=float(fluka[:,1].sum()*step),
@@ -59,12 +68,13 @@ def main():
         ax.plot(x,fluka[:,1]/fmax,label='FLUKA all particles',color='C1')
         ax.set(xlim=(6.5,9.5),xlabel='AB depth (cm)',ylabel='Independently peak-normalized IDD',title=case+' — peak detail')
         for ax in axes[row]:ax.grid(alpha=.2);ax.legend(fontsize=8)
-    fig.suptitle(f"R=20 cm water sphere, 100 MeV | FLUKA: {meta['total_histories']:,} histories per incidence | BFP: unconverged preview",fontsize=12)
+    source_note='Different transverse sources in BFP and FLUKA' if any(not m['same_spatial_source'] for m in metrics.values()) else ''
+    fig.suptitle(f"R=20 cm water sphere, 100 MeV | FLUKA: {meta['total_histories']:,} histories per incidence\nBFP: {grid_label}; spatial/angular convergence remains unverified\n{source_note}",fontsize=11)
     output=args.solver/'sphere_vs_fluka'
     fig.savefig(output.with_suffix('.png'),dpi=180)
     fig.savefig(output.with_suffix('.pdf'))
     plt.close(fig)
-    (args.fluka/'comparison_metrics.json').write_text(json.dumps(metrics,indent=2)+'\n')
+    (report_dir/'comparison_metrics.json').write_text(json.dumps(metrics,indent=2)+'\n')
     text=['# 球体 FLUKA 参考解','',
       '半径 20 cm、水、100 MeV、球面点源；径向和上方 5° 入射各 4×50,000 = 200,000 条历史。',
       '采用 FLUKA 4-5.2 HADROTHE；球外为吸收边界。AB 深度为 FLUKA z+20 cm，2000 箱，箱宽 0.02 cm。','',
@@ -72,17 +82,19 @@ def main():
       '三个通道分别为全部粒子、PROTON（全部质子）和 BEAMPART（原束流粒子）。BFP 初级+次级质子模型与 FLUKA 全粒子剂量并非相同物种定义。',
       '束流为零横向宽度、零角发散；采用 FLUKA 高斯动量分布，按 dE/dp=β 将标称 σE=1 MeV 换算为动量 FWHM。这不是严格的高斯动能分布。',
       '为避免球面几何容差，起点沿射线内移 10⁻⁶ cm。FLUKA 默认质子阈值为 0.3 MeV；BFP 的能量下界为 1 MeV并有自己的截断计分。','',
-      'BFP 为 2000 步、24×24 横向区间、128 能群、5×5 角度的未收敛预览；保留原始负欠冲，不调整参数、位置或原始幅值以贴合 FLUKA。','',
+      f'BFP 网格：{grid_label}；空间/角度联合收敛尚未验证。保留原始负欠冲，不调整参数、位置或原始幅值以贴合 FLUKA。','',
       '| 入射 | BFP 峰位 cm | FLUKA 峰位 cm | 峰位差 mm | FLUKA 峰处相对 SE % | 0–10 cm MAE / RMSE pp |',
       '|---|---:|---:|---:|---:|---:|']
     for case,m in metrics.items():
         e=m['0_10_cm']
         text.append(f"| {case} | {m['bfp_peak']['depth_cm']:.3f} | {m['fluka_peak']['depth_cm']:.3f} | {m['peak_position_difference_mm']:+.3f} | {m['fluka_peak_relative_SE_percent']:.3f} | {e['MAE_pp']:.3f} / {e['RMSE_pp']:.3f} |")
+    if source_note:
+        text.extend(['','当前 BFP 与 FLUKA 的横向源宽度不同；下面的差异包含源差异，不能视为同源精度验证。'])
     text.extend(['','形状误差各曲线独立峰归一化，单位为百分点 pp；原始峰值、积分与 0–40 cm 指标见 `comparison_metrics.json`。',
                  '统计误差来自 4 个独立批次的 USRBIN 合并结果；低剂量尾部相对误差可能较大。','',
                  '输入、随机数、版本、可执行文件 SHA-256 和历史数核验见各算例 `run_manifest.json`。',
-                 '图：`../water100-full/sphere_vs_fluka.pdf`。'])
-    (args.fluka/'README.md').write_text('\n'.join(text)+'\n')
+                 f'图：`{output.with_suffix(".pdf").resolve()}`。'])
+    (report_dir/'README.md').write_text('\n'.join(text)+'\n')
     print(json.dumps(metrics,indent=2))
     print(output.with_suffix('.pdf'))
 

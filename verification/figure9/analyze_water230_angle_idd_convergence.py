@@ -11,7 +11,7 @@ import numpy as np
 from scipy.optimize import brentq
 
 from analyze_dose_formula_matrix import COMPONENTS, SCORES, errors, refs
-from analyze_water_dst import normalized
+from analyze_water_dst import normalized, crossing
 from run_low_energy_stopping_audit import ROOT, digest, write
 
 BASE=ROOT/'eq112_113_weak_reference_secondary/water230_pcg_psi_order'
@@ -63,9 +63,16 @@ def main():
     self_rows=[];ref_rows=[]
     for comp in COMPONENTS:
         norm={n:100*normalized(runs[n][1][comp]) for n in ANGLES}
+        reference=normalized(ref[comp])
+        plateau_end=min(6.,crossing(x_ref,reference,.5,distal=False))
+        plateau=(x>0)&(x<plateau_end)&(fluka[comp]>.1)
+        assert plateau.any(), comp
         for n in ANGLES:
             mae,rmse=errors(norm[n],100*fluka[comp])
-            ref_rows.append(dict(component=comp,angle=n,mae_vs_fluka_pp=mae,rmse_vs_fluka_pp=rmse))
+            pmae,prmse=errors(norm[n][plateau],100*fluka[comp][plateau])
+            ref_rows.append(dict(component=comp,angle=n,mae_vs_fluka_pp=mae,rmse_vs_fluka_pp=rmse,
+                plateau_mae_pp=pmae,plateau_rmse_pp=prmse,full_nodes=len(x),
+                plateau_nodes=int(plateau.sum()),plateau_end_cm=plateau_end))
         pairs=[]
         for a,b in [(11,21),(21,41)]:
             mae,rmse=errors(norm[a],norm[b]);pairs.append((mae,rmse))
@@ -122,6 +129,8 @@ def main():
     summary=dict(complete=True,case='water230',angle_grids=list(ANGLES),depth_steps=2000,energy_groups=500,
         lateral_cells=[14,14],metric='Clip negatives and independently peak-normalize each curve; compare on same 2000 depth nodes; pp.',
         self_convergence=self_rows,fluka_errors=ref_rows,
+        full_interval='0 < x <= 40 cm',
+        plateau_definition='0 < x < min(6 cm, FLUKA proximal P50), normalized FLUKA dose > 0.1; same native-peak normalization as full interval.',
         configs={str(n):dict(binary_sha256=manifests[n]['binary_sha256'],
             manifest_sha256=digest(BASE/f'angle{n}/fluka_S/run_manifest.json'),
             dose_sha256=digest(BASE/f'angle{n}/fluka_S/dose_components_audit.csv')) for n in ANGLES},
@@ -141,6 +150,12 @@ def main():
         s21=next(r for r in self_rows if r['component']==comp and r['coarse_angle']==21)
         f=[next(r for r in ref_rows if r['component']==comp and r['angle']==n) for n in ANGLES]
         lines.append(f"| {comp} | {s11['self_MAE_pp']:.6f} / {s11['self_RMSE_pp']:.6f} | {s21['self_MAE_pp']:.6f} / {s21['self_RMSE_pp']:.6f} | {s11['observed_order_from_MAE']:.3f} / {s11['observed_order_from_RMSE']:.3f} | "+'; '.join(f"{r['mae_vs_fluka_pp']:.6f} / {r['rmse_vs_fluka_pp']:.6f}" for r in f)+' |')
+    lines += ['', '## 角度网格：全域与平台对 FLUKA 的误差','',
+        '全域为 0<x≤40 cm，共2000点；平台为 0<x<min(6 cm, FLUKA近端P50)，且归一化FLUKA剂量>0.1。两者使用同一套原生峰归一化曲线，不在平台内重新归一化。单位均为pp。','',
+        '| 分量 | 角网格 | 全域 MAE / RMSE | 平台 MAE / RMSE | 平台点数 |',
+        '|---|---:|---:|---:|---:|']
+    for r in ref_rows:
+        lines.append(f"| {r['component']} | {r['angle']}×{r['angle']} | {r['mae_vs_fluka_pp']:.6f} / {r['rmse_vs_fluka_pp']:.6f} | {r['plateau_mae_pp']:.6f} / {r['plateau_rmse_pp']:.6f} | {r['plateau_nodes']} |")
     lines += ['', '## 解读','',
         'self MAE/RMSE 的 21→41 小于11→21，表示这三个分辨率上计算曲线之间的差在缩小；有效阶由实际角步长 h=2/(N+1) 拟合。它还不能单独证明渐近角度收敛。FLUKA MAE/RMSE 是否也下降，要看最后一列；self 差减小并不要求参考误差同步减小。','',
         '所有运行的逐步剂量输出均完整。11、21、41网格均使用同一角度扩散模型；21网格二进制修订不同，但已有完整 PCG 检查和优化前后回归记录，详见 [PCG运行说明](../eq112_113_weak_reference_secondary/water230_pcg_psi_order/README.md)。文件哈希和共同输入哈希保存在 `summary.json`。','',

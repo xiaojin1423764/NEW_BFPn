@@ -21,6 +21,7 @@
 !verification/figure9/centered_fd_bone100_dt.patch
 !verification/figure9/psi_angle_order.patch
 !verification/figure9/bone_baseline.lock.json
+!verification/figure9/cuboid_baseline.lock.json
 !verification/figure9/fluka_unrestricted_stopping/mgdraw_getlet.f
 
 # Generated trees, dependencies, and binary/media files stay local.
@@ -30,7 +31,9 @@
 **/.venv/
 **/__pycache__/
 **/results/
+verification/figure9/convergence_dossier/backup-*/
 **/wheels/
+.tools/
 *.pdf
 *.png
 *.jpg
@@ -45,3 +48,5 @@
 **/cmake_install.cmake
 
 !verification/sphere/sphere_methods.inc
+
+!verification/sphere/bone_secondary_reaction_calibration.f.in

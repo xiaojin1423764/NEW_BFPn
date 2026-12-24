@@ -3340,6 +3340,46 @@ $q$、$G^{12}$ 和混合导数的角度算子。完整模型可使用式 \eqref{
 保留论文的 Strang 框架并不意味着可以直接复用论文的 DST 角度求解器或忽略原方程系数；
 这些部分必须随连续模型的选择一起改变。
 
+\equationsection{16}
+\section*{16. IDD 对照的全域与平台误差}
+
+比较数值求解器与 FLUKA 的积分深度剂量（IDD）时，先将两条曲线分别按各自的原生峰值
+归一化为百分数。令 $D_i$ 为求解器在深度 $x_i$ 的 IDD，$F_i$ 为插值到相同深度点的
+FLUKA 参考 IDD，则
+\begin{equation}
+  C_i=100\frac{D_i}{\max_j D_j},
+  \qquad
+  R_i=100\frac{F_i}{\max_j F_j},
+  \qquad
+  e_i=C_i-R_i .
+  \label{eq:legacy-151}
+\end{equation}
+$e_i$ 的单位是百分点（percentage point，pp），不是相对百分误差。定义任一深度范围的
+点集为 $\mathcal I$，点数为 $N_{\mathcal I}$，则该范围内的平均绝对误差和均方根误差为
+\begin{equation}
+  \operatorname{MAE}_{\mathcal I}
+  =\frac{1}{N_{\mathcal I}}\sum_{i\in\mathcal I}|e_i|,
+  \qquad
+  \operatorname{RMSE}_{\mathcal I}
+  =\sqrt{\frac{1}{N_{\mathcal I}}
+    \sum_{i\in\mathcal I}e_i^2}.
+  \label{eq:legacy-152}
+\end{equation}
+
+本报告的角度网格误差汇总使用以下两个点集：
+\begin{align}
+  \mathcal I_{\rm full}
+  &=\{i:0<x_i\le 40\,\mathrm{cm}\},
+  \label{eq:legacy-153}\\
+  \mathcal I_{\rm plateau}
+  &=\left\{i:0<x_i<\min(6\,\mathrm{cm},x_{\rm P50}),\ R_i>10\right\}.
+  \label{eq:legacy-154}
+\end{align}
+其中 $x_{\rm P50}$ 是 FLUKA 近端上升段首次达到其自身峰值一半的位置，$R_i>10$
+表示参考曲线高于自身峰值的 $10\%$。平台指标沿用式 \eqref{eq:legacy-151} 的全曲线峰值
+归一化，不在平台区间再次归一化。每个深度点等权参与式 \eqref{eq:legacy-152} 的求和；
+因此这里报告的是离散深度节点上的误差统计，而非按区间长度积分得到的连续范数。
+
 \section*{参考资料}
 
 \begin{enumerate}

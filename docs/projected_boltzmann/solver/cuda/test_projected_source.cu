@@ -45,6 +45,14 @@ int main() {
     auto dE1=device(E1), dE2=device(E2), dw=device(weights);
     auto dp=device(ptr), di=device(idx), dtp=device(tileptr), dti=device(tileidx);
     auto out=device(std::vector<double>(F.size()));
+#ifdef BFPN_TEST_SEPARATED_SOURCE
+    auto angular_F=device(std::vector<double>(F.size()));
+    auto angular_f=device(std::vector<double>(F.size()));
+    std::vector<int> energy_ptr{0,3,6,9}, energy_idx{0,1,2,0,1,2,0,1,2};
+    auto dep=device(energy_ptr), dei=device(energy_idx);
+    auto separated=device(std::vector<double>(F.size()));
+    double separated_error=0;
+#endif
     double maxerr=0, slope_effect=0;
     for (bool zero_slope : {false,true}) for (bool legacy : {false,true}) {
         if (zero_slope) {
@@ -57,6 +65,15 @@ int main() {
         check(cudaGetLastError()); check(cudaDeviceSynchronize());
         std::vector<double> got(F.size());
         check(cudaMemcpy(got.data(),out,got.size()*sizeof(double),cudaMemcpyDeviceToHost));
+#ifdef BFPN_TEST_SEPARATED_SOURCE
+        separatedSourceAngularKernel<<<1,32>>>(dF,dO,df,dof,angular_F,angular_f,dp,di,dw,ng,lanes,na);
+        separatedSourceEnergyKernel<<<1,32>>>(angular_F,angular_f,separated,dE1,dE2,dep,dei,ng,lanes,.52,legacy);
+        check(cudaGetLastError()); check(cudaDeviceSynchronize());
+        std::vector<double> split(F.size());
+        check(cudaMemcpy(split.data(),separated,split.size()*sizeof(double),cudaMemcpyDeviceToHost));
+        for (int k=0;k<(int)got.size();++k)
+            separated_error=std::max(separated_error,std::abs(got[k]-split[k]));
+#endif
         for (int o=0; o<ng; ++o) for (int lane=0; lane<lanes; ++lane) {
             double expected=0, no_slope=0;
             for (int s=0; s<ng; ++s) for (int b=0; b<na; ++b) {
@@ -80,5 +97,10 @@ int main() {
     for (void* p : {(void*)dF,(void*)dO,(void*)df,(void*)dof,(void*)dE1,(void*)dE2,
                     (void*)dw,(void*)dp,(void*)di,(void*)dtp,(void*)dti,(void*)out}) check(cudaFree(p));
     std::printf("Eq61 GPU vs independent Gauss: max error %.3e; omitted-slope effect %.3e\n",maxerr,slope_effect);
+#ifdef BFPN_TEST_SEPARATED_SOURCE
+    for (void* p : {(void*)angular_F,(void*)angular_f,(void*)dep,(void*)dei,(void*)separated}) check(cudaFree(p));
+    std::printf("Separated production source vs fused reference: %.3e\n",separated_error);
+    if (separated_error>=1e-13) return 1;
+#endif
     return maxerr<1e-13 && slope_effect>1e-4 ? 0 : 1;
 }

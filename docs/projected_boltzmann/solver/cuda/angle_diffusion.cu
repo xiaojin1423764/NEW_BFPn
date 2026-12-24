@@ -68,7 +68,10 @@ __device__ double blockSum(double value, double* warp_sums) {
         if (lane == 0) warp_sums[0] = total;
     }
     __syncthreads();
-    return warp_sums[0];
+    const double result = warp_sums[0];
+    // Finish every reader before the next reduction reuses this storage.
+    __syncthreads();
+    return result;
 }
 
 __device__ double applyDg(

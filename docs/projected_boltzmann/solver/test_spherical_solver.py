@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import numpy as np
-from full_metric_solver import Grid
+from full_metric_solver import FullMetricSolver, Grid
 from spherical_geometry import SphereGeometry
 from spherical_solver import SphericalSolver
 from spherical_scoring import ab_bin_fractions
@@ -63,7 +63,7 @@ class SphereTests(unittest.TestCase):
         geometry=small_sphere(tilt_deg=tilt)
         grid=Grid(nx=nx,ny=3,nz=3,ng=8,nu=3,nv=3,lx=geometry.march_length,
                   ly=2*(2+abs(geometry.center_local[1])),lz=4,emax=80)
-        return SphericalSolver(grid,'water',60,geometry=geometry,sigma_table_root=None)
+        return SphericalSolver(grid,'water',60,geometry=geometry,sigma_table_root=None,point_source=True)
 
     def test_point_source_normalization_and_boundary(self):
         solver=self.solver(5)
@@ -126,5 +126,46 @@ class SphereTests(unittest.TestCase):
             self.assertAlmostEqual(integral,ab[:,1].sum()*4/solver.grid.nx,places=9)
             self.assertEqual(json.loads((path/'geometry.json').read_text())['tilt_deg'],5)
             with self.assertRaises(FileExistsError):solver.run(path)
+
+    def test_cropped_window_preserves_free_flight_and_scoring(self):
+        for tilt in (0,-5):
+            geometry=SphereGeometry(tilt_deg=tilt)
+            grid=Grid(nx=8,ny=3,nz=3,ng=8,nu=3,nv=3,
+                      lx=geometry.march_length,ly=8,lz=8,emax=80)
+            solver=SphericalSolver(grid,'water',60,geometry=geometry,sigma_table_root=None,point_source=True)
+            solver.energy_base[:]=0
+            solver.sigma_tr[:]=0
+            initial=solver.primary.sum()
+            solver.advance()
+            self.assertAlmostEqual(solver.primary.sum()/initial,1)
+            with tempfile.TemporaryDirectory() as tmp:
+                # Use a fresh solver so scoring covers the full depth history.
+                scored=SphericalSolver(grid,'water',60,geometry=geometry,sigma_table_root=None)
+                scored.run(tmp)
+                beam=np.loadtxt(Path(tmp)/'idd_beam.csv',delimiter=',')
+                ab=np.loadtxt(Path(tmp)/'idd_output.txt')
+                self.assertAlmostEqual(np.trapezoid(beam[:,1],beam[:,0]),
+                                       ab[:,1].sum()*40/grid.nx,places=9)
+
+    def test_gaussian_matches_cuboid_and_survives_curved_entrance(self):
+        for tilt in (0,-5,5):
+            geometry=SphereGeometry(tilt_deg=tilt)
+            grid=Grid(nx=400,ny=31,nz=31,ng=8,nu=3,nv=3,
+                      lx=geometry.march_length,ly=8,lz=8,emax=80)
+            solver=SphericalSolver(grid,'water',60,geometry=geometry,sigma_table_root=None)
+            cuboid=FullMetricSolver(grid,'water',60,sigma_table_root=None)
+            np.testing.assert_array_equal(solver.incident,cuboid.primary)
+            # Vacuum flight: no energy or angular evolution. Advance far enough
+            # that every ray in the window has entered, but none has exited.
+            state=solver.primary
+            for previous,end in zip(np.arange(0,2,.05),np.arange(.05,2.05,.05)):
+                state=solver._sphere_transport(state,previous,end-previous,0)
+                mask=geometry.contains(solver.local_plane(end))
+                self.assertTrue(np.all(state[...,~mask]==0))
+            np.testing.assert_allclose(state,cuboid.primary,rtol=1e-13,atol=1e-15)
+            weight=grid.de*grid.du*grid.dv*grid.dy*grid.dz
+            self.assertAlmostEqual(np.sum(state*solver.q[None,:,:,None,None]**-1.5)*weight,1)
+            state=solver._sphere_transport(state,2,.05,0)
+            np.testing.assert_allclose(state,cuboid.primary,rtol=1e-13,atol=1e-15)
 
 if __name__=='__main__':unittest.main()

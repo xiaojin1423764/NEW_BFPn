@@ -20,6 +20,18 @@ from spherical_geometry import SphereGeometry
 
 FLUKA=Path('/home/xiaojin/Downloads/fluka4-5.2')
 CHANNELS={51:'total',52:'beam_primary',53:'all_protons'}
+MATERIALS={
+    'water': ('PWATER', 1.0, [
+        'MATERIAL,0,0,1,0,0,0,PWATER',
+        'COMPOUND,-0.1111,HYDROGEN,-0.8889,OXYGEN,0,0,PWATER']),
+    'bone': ('PBONE', 1.757, [
+        'MATERIAL,15,0,2.2,0,0,0,PHOSPHO',
+        'MATERIAL,16,0,2.0,0,0,0,SULFUR',
+        'MATERIAL,0,0,1.757,0,0,0,PBONE',
+        'COMPOUND,-0.042,HYDROGEN,-0.194,CARBON,-0.04,NITROGEN,PBONE',
+        'COMPOUND,-0.425,OXYGEN,-0.001,SODIUM,-0.002,MAGNESIU,PBONE',
+        'COMPOUND,-0.092,PHOSPHO,-0.003,SULFUR,-0.201,CALCIUM,PBONE']),
+}
 
 
 def digest(path):
@@ -30,10 +42,13 @@ def write(path,data):
     Path(path).write_text(json.dumps(data,indent=2)+'\n')
 
 
-def make_input(geometry,energy,sigma_energy,histories,seed,bins):
+def make_input(geometry,energy,sigma_energy,histories,seed,bins,sigma_yz=0.0,material='water'):
     r=geometry.radius
+    material_name, density, material_cards = MATERIALS[material]
+    if not np.isfinite(sigma_yz) or sigma_yz<0:
+        raise ValueError('sigma_yz must be finite and nonnegative')
     # FLUKA (x,y,z) = laboratory (Y,Z,X); its z is the AB axis.
-    inset=1e-6
+    inset=-1e-6 if sigma_yz>0 else 1e-6
     position=geometry.source+inset*geometry.direction
     x,y,z=position[[1,2,0]]
     ux,uy,uz=geometry.direction[[1,2,0]]
@@ -42,20 +57,33 @@ def make_input(geometry,energy,sigma_energy,histories,seed,bins):
     momentum=np.sqrt(energy*(energy+2*mass))
     beta=momentum/(energy+mass)
     fwhm_p=2*np.sqrt(2*np.log(2))*sigma_energy/beta/1000
+    fwhm_yz=2*np.sqrt(2*np.log(2))*sigma_yz
+    # BEAM widths are signed FWHMs. For a rotated finite-width beam, FLUKA
+    # requires BEAMAXES and BEAMPOS direction cosines in that beam frame.
+    beam_cards=[f'BEAM,{-energy/1000:.16g},{-fwhm_p:.16g},0,{-fwhm_yz:.16g},{-fwhm_yz:.16g},1,PROTON']
+    if sigma_yz>0:
+        ex=geometry.rotation[:,1][[1,2,0]]
+        beam_cards.extend([
+            'BEAMAXES,'+','.join(f'{v:.16g}' for v in [*ex,ux,uy,uz]),
+            f'BEAMPOS,{x:.16g},{y:.16g},{z:.16g},0,0,0'])
+        regions=['END','regBH     5 -world','regVac    5 +world -target','regTarg   5 +target','END','GEOEND']
+        assignments=[f'ASSIGNMAT,{material_name},regTarg','ASSIGNMAT,VACUUM,regVac','ASSIGNMAT,BLCKHOLE,regBH']
+    else:
+        beam_cards.append(f'BEAMPOS,{x:.16g},{y:.16g},{z:.16g},{ux:.16g},{uy:.16g},0')
+        regions=['END','regBH     5 +world -target','regTarg   5 +target','END','GEOEND']
+        assignments=[f'ASSIGNMAT,{material_name},regTarg','ASSIGNMAT,BLCKHOLE,regBH']
     lines=[
         '* Independent sphere reference; lengths cm, kinetic energy GeV.',
         '* FLUKA x=lab Y, y=lab Z, z=lab X. Report AB depth z+R.',
-        'TITLE',f'Water sphere R={r:g} cm E={energy:g} MeV tilt={geometry.tilt_deg:g} deg',
+        'TITLE',f'{material.title()} sphere R={r:g} cm E={energy:g} MeV tilt={geometry.tilt_deg:g} deg',
         'FREE','DEFAULTS,0,0,0,0,0,0,HADROTHE',
-        f'BEAM,{-energy/1000:.16g},{-fwhm_p:.16g},0,0,0,1,PROTON',
-        f'BEAMPOS,{x:.16g},{y:.16g},{z:.16g},{ux:.16g},{uy:.16g},0',
+        *beam_cards,
         'GEOBEGIN,0,0,0,0,0,0,COMBNAME',
-        '  0 0          Sphere, outside absorbing blackhole',
+        '  0 0          Sphere with incident beam',
         f'SPH world 0 0 0 {5*r:.16g}',f'SPH target 0 0 0 {r:.16g}',
-        'END','regBH     5 +world -target','regTarg   5 +target','END','GEOEND',
-        'MATERIAL,0,0,1,0,0,0,PWATER',
-        'COMPOUND,-0.1111,HYDROGEN,-0.8889,OXYGEN,0,0,PWATER',
-        'ASSIGNMAT,PWATER,regTarg','ASSIGNMAT,BLCKHOLE,regBH',
+        *regions,
+        *material_cards,
+        *assignments,
         '* USRBIN uses full Cartesian bin volume; multiply by (2R)^2 and 1000 for MeV cm2/g.',
     ]
     for unit,name in CHANNELS.items():
@@ -69,6 +97,9 @@ def make_input(geometry,energy,sigma_energy,histories,seed,bins):
     return '\n'.join(lines)+'\n',dict(
         source_inset_cm=inset,fluka_source_cm=[float(x),float(y),float(z)],
         fluka_direction=[float(ux),float(uy),float(uz)],
+        spatial='gaussian' if sigma_yz>0 else 'point',sigma_yz_cm=sigma_yz,
+        transverse_FWHM_cm=float(fwhm_yz),angular_divergence_mrad=0,
+        exterior='vacuum to world boundary, then blackhole' if sigma_yz>0 else 'blackhole',
         energy_MeV=energy,nominal_sigma_energy_MeV=sigma_energy,
         momentum_FWHM_GeV_c=float(fwhm_p),
         energy_sampling='FLUKA Gaussian momentum; width matches sigma_E through dE/dp=beta. Not an exact Gaussian in kinetic energy.')
@@ -96,18 +127,23 @@ def parse_lis(path,radius):
     return np.column_stack((depth,values*area*1000,errors))
 
 
-def run_case(case,args):
-    geometry=SphereGeometry(args.radius,10,0 if case=='radial' else -5)
+def run_case(case,args,*,geometry=None,seed=None):
+    if geometry is None:
+        geometry=SphereGeometry(args.radius,10,0 if case=='radial' else -5)
+    if seed is None:
+        seed=args.seed+(0 if case=='radial' else 10000)
     folder=(args.output/case).resolve()
     folder.mkdir(parents=True,exist_ok=False)
-    text,beam=make_input(geometry,args.energy,1,args.histories,args.seed+(0 if case=='radial' else 10000),args.bins)
+    text,beam=make_input(geometry,args.energy,args.sigma_energy,args.histories,
+                         seed,args.bins,args.sigma_yz,args.material)
     (folder/'sphere.inp').write_text(text)
     command=[str(args.fluka/'bin/rfluka'),'-e',str(args.fluka/'bin/fluka'),'-M',str(args.cycles),'sphere']
     env=dict(os.environ,FLUPRO=str(args.fluka))
     manifest=dict(status='running',geometry=geometry.metadata(),beam=beam,
         histories_per_cycle=args.histories,cycles=args.cycles,total_histories=args.histories*args.cycles,
-        seed=args.seed+(0 if case=='radial' else 10000),bins=args.bins,
-        material='PWATER, rho=1 g/cm3, H=0.1111 O=0.8889 mass fractions',
+        seed=seed,bins=args.bins,
+        material=args.material,fluka_material=MATERIALS[args.material][0],
+        density_g_per_cm3=MATERIALS[args.material][1],material_cards=MATERIALS[args.material][2],
         input_sha256=digest(folder/'sphere.inp'),binary_sha256=digest(args.fluka/'bin/fluka'),
         runner_sha256=digest(__file__),fluka_version=(args.fluka/'Version.tag').read_text(),command=command)
     write(folder/'run_manifest.json',manifest)
@@ -147,9 +183,12 @@ def run_case(case,args):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--fluka',type=Path,default=FLUKA)
-    p.add_argument('--output',type=Path,default=HERE/'results/fluka-water100')
+    p.add_argument('--output',type=Path,default=HERE/'results/fluka-water100-gaussian')
     p.add_argument('--radius',type=float,default=20)
     p.add_argument('--energy',type=float,default=100)
+    p.add_argument('--material',choices=tuple(MATERIALS),default='water')
+    p.add_argument('--sigma-yz',type=float,default=0.3,help='Transverse Gaussian sigma in cm; 0 reproduces the old point source')
+    p.add_argument('--sigma-energy',type=float,default=1)
     p.add_argument('--histories',type=int,default=50000)
     p.add_argument('--cycles',type=int,default=4)
     p.add_argument('--bins',type=int,default=2000)
@@ -159,6 +198,8 @@ def main():
     args.fluka=args.fluka.resolve()
     args.output=args.output.resolve()
     if min(args.histories,args.cycles,args.bins)<=0: p.error('positive histories, cycles and bins required')
+    if not np.isfinite(args.sigma_yz) or args.sigma_yz<0 or not np.isfinite(args.sigma_energy) or args.sigma_energy<0:
+        p.error('source sigmas must be finite and nonnegative')
     cases=['radial','tilted'] if args.incidence=='both' else [args.incidence]
     args.output.mkdir(parents=True,exist_ok=True)
     with ThreadPoolExecutor(max_workers=2) as pool:

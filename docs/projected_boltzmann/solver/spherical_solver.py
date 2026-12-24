@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Full-metric CPU reference on a sphere with a point source on its surface."""
+"""Full-metric CPU sphere reference with the cuboid's Gaussian incident beam."""
 import argparse
 import json
 from pathlib import Path
@@ -10,31 +10,36 @@ from spherical_scoring import ab_bin_fractions
 
 
 class SphericalSolver(FullMetricSolver):
-    def __init__(self, grid, material, beam_energy, geometry=None, **kwargs):
+    def __init__(self, grid, material, beam_energy, geometry=None, point_source=False, **kwargs):
         self.geometry = geometry or SphereGeometry()
         if not np.isclose(grid.lx, self.geometry.march_length):
             raise ValueError("grid.lx must equal sphere.march_length")
         if grid.ny % 2 != 1 or grid.nz % 2 != 1 or grid.nu % 2 != 1 or grid.nv % 2 != 1:
-            raise ValueError("point source needs odd spatial and angular cell counts")
-        center = self.geometry.center_local
-        if grid.ly/2 < self.geometry.radius + abs(center[1]) or grid.lz/2 < self.geometry.radius:
-            raise ValueError("transverse grid must enclose the entire sphere")
+            raise ValueError("centered incident beam needs odd spatial and angular cell counts")
+        if not np.all(np.isfinite([grid.ly,grid.lz])) or min(grid.ly,grid.lz)<=0:
+            raise ValueError("transverse widths must be finite and positive")
         self.depth = 0.0
         self.escaped = np.zeros(2)
+        if point_source:
+            kwargs['sigma_yz']=1e-6
         super().__init__(grid, material, beam_energy, **kwargs)
 
     def _initial_distribution(self, sigma_e, sigma_yz):
-        if not np.isfinite(sigma_e) or sigma_e <= 0:
-            raise ValueError("sigma_e must be finite and positive")
-        # C is exactly the central spatial node, e_s the central angular node.
-        g = self.grid
-        energy = np.exp(-0.5*((g.energy-self.beam_energy)/sigma_e)**2)
-        norm = energy.sum()*g.de*g.du*g.dv*g.dy*g.dz
-        if not np.isfinite(norm) or norm <= 0:
+        if not np.all(np.isfinite([sigma_e,sigma_yz])) or min(sigma_e,sigma_yz)<=0:
+            raise ValueError("source sigmas must be finite and positive")
+        self.sigma_yz=sigma_yz
+        self.incident=super()._initial_distribution(sigma_e,sigma_yz)
+        if not np.isfinite(self.incident).all():
             raise ValueError("beam energy is unresolved by the energy grid")
-        state = np.zeros((g.ng, g.nv, g.nu, g.ny, g.nz))
-        state[:, g.nv//2, g.nu//2, g.ny//2, g.nz//2] = energy/norm
-        return state
+        self.entry_depth,self.exit_depth=self.geometry.ray_interval(
+            self.geometry.to_world(self.local_plane(0)),self.geometry.direction)
+        return self._absorb(self.incident,0,0,audit=False)
+
+    def _inject(self,state,previous,depth):
+        tolerance=1e-12*max(1,self.geometry.radius)
+        entering=(self.entry_depth>previous+tolerance)&(self.entry_depth<=depth+tolerance)
+        entering &= self.geometry.contains(self.local_plane(depth))
+        return state+np.where(entering,self.incident,0)
 
     def local_plane(self, depth):
         yy, zz = np.meshgrid(self.grid.y, self.grid.z, indexing="ij")
@@ -55,12 +60,15 @@ class SphericalSolver(FullMetricSolver):
         count = max(1, int(np.ceil(step*rate/0.45)))
         dt = step/count
         for i in range(count):
+            previous=start+i*dt
             end = start+(i+1)*dt
             predictor = self._absorb(state+dt*self._transport_rhs(state), end, species, audit=False)
             # Predictor is auxiliary: count only losses from the accepted update.
             # The absorbing domain also applies to all intermediate RHS values.
             state = self._absorb(state+0.5*dt*(self._transport_rhs(state)+
                                 self._transport_rhs(predictor)), end, species)
+            if species==0:
+                state=self._inject(state,previous,end)
         return state
 
     def advance(self):
@@ -113,7 +121,8 @@ class SphericalSolver(FullMetricSolver):
         np.savetxt(output/'idd_beam.csv', beam_rows, delimiter=',', header='s_cm,primary_idd,total_idd')
         (output/'run.json').write_text(json.dumps(dict(material=self.material, energy_MeV=self.beam_energy,
             grid=self.grid.__dict__, escaped_projected_mass=self.escaped.tolist(),
-            boundary='absorbing sphere, node mask at each transverse Heun substep',
+            source=dict(sigma_yz_cm=self.sigma_yz,entrance='Gaussian at C reference plane with deferred surface inflow'),
+            boundary='absorbing sphere, node mask and primary inflow at each transverse Heun substep',
             ab_scoring='analytic projected-cell overlap with trapezoidal beam slabs',
             secondary_fraction=self.secondary_fraction), indent=2)+'\n')
 
@@ -126,9 +135,13 @@ def main():
     p.add_argument('--source-angle-deg', type=float, default=10.0)
     p.add_argument('--material', choices=sorted(MATERIALS), default='water')
     p.add_argument('--energy', type=float, default=100)
+    p.add_argument('--sigma-yz', type=float, default=0.3)
+    p.add_argument('--point-source', action='store_true')
     p.add_argument('--nx', type=int, default=2000)
     p.add_argument('--ny', type=int, default=31)
     p.add_argument('--nz', type=int, default=31)
+    p.add_argument('--ly', type=float, default=8, help='Full local y width in cm')
+    p.add_argument('--lz', type=float, default=8, help='Full local z width in cm')
     p.add_argument('--ng', type=int, default=48)
     p.add_argument('--nu', type=int, default=9)
     p.add_argument('--nv', type=int, default=9)
@@ -138,9 +151,10 @@ def main():
     for case in cases:
         geometry = SphereGeometry(args.radius,args.source_angle_deg,0 if case=='radial' else args.tilt_deg)
         grid = Grid(nx=args.nx,ny=args.ny,nz=args.nz,ng=args.ng,nu=args.nu,nv=args.nv,
-                    lx=geometry.march_length, ly=2*(geometry.radius+abs(geometry.center_local[1])),
-                    lz=2*geometry.radius, emax=max(110,args.energy+10))
-        solver = SphericalSolver(grid,args.material,args.energy,geometry=geometry,sigma_table_root=None)
+                    lx=geometry.march_length, ly=args.ly,
+                    lz=args.lz, emax=max(110,args.energy+10))
+        solver = SphericalSolver(grid,args.material,args.energy,geometry=geometry,sigma_table_root=None,
+                                 sigma_yz=args.sigma_yz,point_source=args.point_source)
         solver.run(args.output/case)
         print(args.output/case)
 

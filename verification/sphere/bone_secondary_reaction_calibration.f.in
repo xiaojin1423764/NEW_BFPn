@@ -1,0 +1,113 @@
+C     Independent PBONE proton calibration, without sphere scores.
+      SUBROUTINE MGDRAW (ICODE,MREG)
+      INCLUDE 'dblprc.inc'
+      INCLUDE 'dimpar.inc'
+      INCLUDE 'caslim.inc'
+      INCLUDE 'trackr.inc'
+      INCLUDE 'genstk.inc'
+      INCLUDE 'paprop.inc'
+      INTEGER ICODE,MREG,NEWREG,I,J,ILO,IHI,BIN
+      DOUBLE PRECISION PEKIN,ELOSS,PATHLEN,PREFIX,BEG,FIN,HI,LO
+      DOUBLE PRECISION SEG,XS,YS,ZS,RULL,WQ,EP,EN,EG,EO,WP
+      INTEGER NG
+      PARAMETER (NG=500)
+      DOUBLE PRECISION EMIN,DE
+      PARAMETER (EMIN=1D0,DE=.518D0)
+      DOUBLE PRECISION LENGTH(NG)
+      LOGICAL OPENED
+      SAVE LENGTH,OPENED
+      DATA LENGTH/NG*0D0/,OPENED/.FALSE./
+      IF (.NOT.OPENED) THEN
+        OPEN(70,FILE='REACTIONS.csv',STATUS='NEW')
+        WRITE(70,'(A)') 'history,x,y,z,energy_MeV,weight,'//
+     &                  'gen_p_N,gen_p_E,gen_n_E,gen_gamma_E,'//
+     &                  'gen_other_E'
+        OPEN(71,FILE='LOCAL.csv',STATUS='NEW')
+        WRITE(71,'(A)') 'history,x,y,z,code,pid,gen,weighted_MeV'
+        OPENED=.TRUE.
+      END IF
+      IF (MREG.NE.2.OR.JTRACK.NE.1.OR.LTRACK.NE.1) RETURN
+      PEKIN=MAX(0D0,ETRACK-AM(1))*1000D0
+      PATHLEN=0D0
+      ELOSS=0D0
+      DO I=1,NTRACK
+        PATHLEN=PATHLEN+TTRACK(I)
+      END DO
+      DO I=1,MTRACK
+        ELOSS=ELOSS+MAX(DTRACK(I),0D0)*1000D0
+      END DO
+      IF (PATHLEN.LE.0D0) THEN
+        IF (PEKIN.LT.EMIN.OR.PEKIN.GE.EMIN+NG*DE) RETURN
+        BIN=INT((PEKIN-EMIN)/DE)+1
+        LENGTH(BIN)=LENGTH(BIN)+CTRACK*WTRACK
+        RETURN
+      END IF
+      PREFIX=0D0
+      DO I=1,NTRACK
+        SEG=TTRACK(I)
+        IF (SEG.LE.0D0) CYCLE
+        BEG=PEKIN+ELOSS*(1D0-PREFIX/PATHLEN)
+        FIN=PEKIN+ELOSS*(1D0-(PREFIX+SEG)/PATHLEN)
+        IF (BEG-FIN.GT.1D-12) THEN
+          ILO=MAX(1,INT((FIN-EMIN)/DE)+1)
+          IHI=MIN(NG,INT((BEG-EMIN)/DE)+1)
+          DO J=ILO,IHI
+            HI=MIN(BEG,EMIN+J*DE)
+            LO=MAX(FIN,EMIN+(J-1)*DE)
+            IF (HI.GT.LO) LENGTH(J)=LENGTH(J)+
+     &                      SEG*WTRACK*(HI-LO)/(BEG-FIN)
+          END DO
+        ELSE IF (FIN.GE.EMIN.AND.BEG.LT.EMIN+NG*DE) THEN
+          BIN=INT((.5D0*(FIN+BEG)-EMIN)/DE)+1
+          LENGTH(BIN)=LENGTH(BIN)+SEG*WTRACK
+        END IF
+        PREFIX=PREFIX+SEG
+      END DO
+      RETURN
+      ENTRY BXDRAW (ICODE,MREG,NEWREG,XS,YS,ZS)
+      RETURN
+      ENTRY SODRAW
+      RETURN
+      ENTRY USDRAW (ICODE,MREG,XS,YS,ZS)
+      IF (.NOT.OPENED.OR.MREG.NE.2.OR.ICODE.NE.101.OR.
+     &    JTRACK.NE.1.OR.LTRACK.NE.1) RETURN
+      PEKIN=MAX(0D0,ETRACK-AM(1))*1000D0
+      IF (PEKIN.LT.EMIN.OR.PEKIN.GE.EMIN+NG*DE) RETURN
+      WP=0D0
+      EP=0D0
+      EN=0D0
+      EG=0D0
+      EO=0D0
+      DO I=1,NP
+        WQ=1000D0*WEI(I)*TKI(I)
+        IF (KPART(I).EQ.1) THEN
+          WP=WP+WEI(I)
+          EP=EP+WQ
+        ELSE IF (KPART(I).EQ.8) THEN
+          EN=EN+WQ
+        ELSE IF (KPART(I).EQ.7) THEN
+          EG=EG+WQ
+        ELSE
+          EO=EO+WQ
+        END IF
+      END DO
+      WRITE(70,101) NCASE,XS,YS,ZS,PEKIN,WTRACK,WP,EP,EN,EG,EO
+ 101  FORMAT(I10,10(',',ES23.15))
+      RETURN
+      ENTRY ENDRAW (ICODE,MREG,RULL,XS,YS,ZS)
+      IF (.NOT.OPENED.OR.MREG.NE.2.OR.RULL.EQ.0D0) RETURN
+      WRITE(71,102) NCASE,XS,YS,ZS,ICODE,JTRACK,LTRACK,
+     &              RULL*WTRACK*1000D0
+ 102  FORMAT(I10,3(',',ES23.15),3(',',I6),',',ES23.15)
+      RETURN
+      ENTRY EEDRAW (ICODE)
+      IF (NCASE.NE.@HISTORIES@) RETURN
+      OPEN(72,FILE='PATH.csv',STATUS='NEW')
+      WRITE(72,'(A)') 'energy_MeV,weighted_path_cm'
+      DO I=1,NG
+        WRITE(72,103) EMIN+(I-.5D0)*DE,LENGTH(I)
+      END DO
+ 103  FORMAT(ES23.15,',',ES23.15)
+      CLOSE(72)
+      RETURN
+      END

@@ -4,6 +4,7 @@ Projected Boltzmann algorithm documentation, CUDA solver source, and Figure 9 ve
 
 - [Algorithm documentation](docs/projected_boltzmann/README.md)
 - [Solver source](docs/projected_boltzmann/solver/README.md)
+- [Current numerical baseline: cuboid, primary σ101 and matched secondary protons](verification/figure9/CUBOID_BASELINE.md)
 - [Figure 9 verification](verification/figure9/README.md)
 - [Spherical domain and oblique incidence](verification/sphere/README.md)
 

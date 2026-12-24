@@ -22,6 +22,7 @@ BASE = Path(__file__).resolve().parent
 OUT = BASE / 'convergence_dossier'
 DE = BASE / 'water230_depth_energy_order_angle11/dose_vs_fluka'
 ANG = BASE / 'water230_angle_idd_convergence'
+COMBINED_GRID = BASE / 'results/water230-nx2000-ng1000-angle11-yz20-pcg-barrier'
 EQ = 'eq112_113_weak_reference_secondary'
 COMPONENTS = ['total', 'primary_continuous', 'primary_eq108', 'secondary_eq109']
 LABELS = {'total': 'Total (Eq.108+109)', 'total_eq108_109': 'Total (Eq.108+109)',
@@ -150,6 +151,18 @@ def main():
     psi_de = read_json(BASE/'water230_depth_energy_order_angle11/summary.json')
     psi_angle = read_json(BASE/f'{EQ}/water230_pcg_psi_order/eq25_angular_convergence/summary.json')
     limit = read_json(DE/'depth_limit_extrapolation.json')
+    combined_status = read_json(COMBINED_GRID/'status.json')
+    combined = read_json(COMBINED_GRID/'comparison.json')
+    assert combined_status['complete'] and combined_status['phase'] == 'complete'
+    assert combined['validation'] == 'All checks passed' and combined['pcg_barrier_fix']
+    assert combined['grid'] == dict(nx=2000, ng=1000, nmu=11, nom=11, ny=20, nz=20)
+    for audit in combined['pcg_audits']:
+        assert all(int(audit[k]) == 0 for k in ('over_1e-9', 'significant_breakdown', 'significant_maxiter'))
+    combined_rows = [next(r for r in combined['metrics']
+                         if r['component'] == 'total_eq108_109' and r['sampling'] == sampling)
+                     for sampling in ('common_500_nodes', 'native_2000_nodes')]
+    for name, sha in combined['output_sha256'].items():
+        assert digest(COMBINED_GRID/name) == sha, name
     experiments = {'depth': [(1000, 500), (2000, 500), (4000, 500)],
                    'energy': [(500, 500), (500, 1000), (500, 2000)]}
     self_rows = []
@@ -227,7 +240,18 @@ def main():
         table(fig,['方向','粗网格','中网格','细网格','标量稳定阶'],rows,bbox=(.055,.49,.89,.32),size=11,widths=[.25,.19,.19,.19,.18])
         notes(fig,['三个方向都是相邻变化减小，但误差值上升。正的“稳定阶”不能解释为逼近FLUKA的阶。',
                    '深度Nx2000：共同500点为0.7385/0.9162；原生2000点为0.7415/0.9206。',
-                   '后一数值与角度11网格基线一致；微小差别源于采样点，不是不同物理设置。'],top=.40,step=.085,size=11)
+                   '后一数值与角度11网格基线一致；微小差别源于采样点，不是不同物理设置。'],top=.445,step=.055,size=11)
+        fig.text(.06,.265,'新增组合网格（2026-12-09）：Total 对 FLUKA 的误差',
+                 fontsize=12,weight='bold',color='#17354e')
+        table(fig,['Nx / Ng / 角度 / yz','采样口径','MAE (pp)','RMSE (pp)'],
+              [['2000 / 1000 / 11×11 / 20×20',
+                '共同500点' if r['sampling']=='common_500_nodes' else '原生2000点',
+                fmt(r['mae_pp'],6),fmt(r['rmse_pp'],6)] for r in combined_rows],
+              bbox=(.055,.135,.89,.11),size=10,widths=[.40,.24,.18,.18])
+        notes(fig,['Water230长方体40×8×8 cm；旧T、FLUKA S；仅修复PCG同步，完整2000步验证通过。',
+                   '原基线Ng=500、yz=14×14；本次同时改变能量与横向网格，不计入上表单方向稳定阶。'],
+              top=.112,step=.035,size=9.5)
+        fig.texts[2].set_text('new-bfpn | 收敛、误差与角度求解诊断汇编 | 第7页补充：2026-12-09')
         save(pdf,fig)
 
         for direction,title in [('depth','深度网格'),('energy','能量网格')]:
@@ -273,16 +297,19 @@ def main():
                    '角度积分在取绝对值之前完成，可能发生抵消；此处的阶不代表完整相空间误差阶。'],top=.29,step=.08,size=11)
         save(pdf,fig)
 
-        fig=page('均匀11/21/41角网格：各分量完整误差', '旧T、Nx2000、Ng500、14×14横向网格；同一2000深度点，单位pp。')
+        fig=page('均匀11/21/41角网格：全域与平台误差', 'Water230；旧T、Nx2000、Ng500、14×14横向网格；各曲线截负后独立按原生峰归一，单位pp。')
         rows=[]
-        for comp in ['total_eq108_109','primary_continuous','primary_eq108','secondary_eq109']:
-            rr=[r for r in angles if r['component']==comp]
-            ss=[r for r in angle_self if r['component']==comp]
-            rows.append([LABELS[comp],*[pair(r['mae_vs_fluka_pp'],r['rmse_vs_fluka_pp']) for r in rr],pair(ss[0]['observed_order_from_MAE'],ss[0]['observed_order_from_RMSE'],3)])
-        table(fig,['分量','11对FLUKA','21对FLUKA','41对FLUKA','曲线自差p'],rows,bbox=(.055,.40,.89,.40),size=10,widths=[.25,.19,.19,.19,.18])
-        notes(fig,['Primary Eq.108的参考误差下降；Total和Primary continuous上升，不能概括成所有分量都变差。',
-                   '各分量相邻计算曲线自差均下降；详细差值曲线及11/21、21/41表见后附专题。',
-                   'Secondary的50–60 pp采用自身峰归一且参考定义不同，不能直接当作其对Total的误差贡献。'],top=.31,step=.085,size=11)
+        for comp in ['total_eq108_109','primary_eq108','secondary_eq109','primary_continuous']:
+            for n in [11,21,41]:
+                r=next(r for r in angles if r['component']==comp and int(r['angle'])==n)
+                rows.append([LABELS[comp],f'{n}×{n}',pair(r['mae_vs_fluka_pp'],r['rmse_vs_fluka_pp']),
+                             pair(r['plateau_mae_pp'],r['plateau_rmse_pp']),r['plateau_nodes']])
+        table(fig,['分量','角网格','全域 MAE / RMSE','平台 MAE / RMSE','平台点数'],rows,
+              bbox=(.055,.30,.89,.53),size=10,widths=[.25,.12,.25,.25,.13])
+        notes(fig,['全域：0<x≤40 cm，共2000点。平台：0<x<min(6 cm, FLUKA近端P50)，且参考剂量>10%。',
+                   '平台与全域使用同一峰值归一化；不在平台内重新归一化。Primary Eq.108保留灾变移除项。',
+                   'Secondary参考为FLUKA total−primary；自身峰归一后的误差不等于其对Total的误差贡献。',
+                   '角度曲线自差与有效阶见后附专题；本页数值另存angle_fluka_errors.csv。'],top=.255,step=.048,size=10)
         save(pdf,fig)
 
         fig=page('Dose计分与关闭角度步：受控对照', '这两类实验均用旧T；dose配对读取相同psi，关闭角度步实验用均匀角网格。')
@@ -375,18 +402,29 @@ def main():
                   BASE/'water230_depth_energy_order_angle11/summary.json',
                   BASE/f'{EQ}/water230_pcg_psi_order/eq25_angular_convergence/summary.json',
                   BASE/'dose_formula_matrix_water/metrics.csv',
-                  BASE/'noangle_grid_dose/water230_partial/angle_on_off_comparison.csv']
+                  BASE/'noangle_grid_dose/water230_partial/angle_on_off_comparison.csv',
+                  *[COMBINED_GRID/name for name in ('comparison.json','metrics.csv','status.json','run_manifest.json')]]
     manifest=dict(output=final.name,pages=page_count(final),summary_pages=summary_n,
                   source_pdf_count=len(sources),sections=sections,
                   summary_data_sha256={str(p.relative_to(BASE)):digest(p) for p in data_sources},
                   output_sha256=digest(final),
                   validation='Recomputed all common-500-node depth/energy MAE/RMSE; recomputed all component IDD self-differences; checked total self-errors against prior JSON; verified final page count.',
-                  angular_scalar_metric_orders=dict(mae=scalar_angle_orders[0],rmse=scalar_angle_orders[1]))
+                  angular_scalar_metric_orders=dict(mae=scalar_angle_orders[0],rmse=scalar_angle_orders[1]),
+                  page7_combined_grid=dict(source=str(COMBINED_GRID.relative_to(BASE)),
+                      grid=combined['grid'],metrics=combined_rows,
+                      validation=combined['validation'],pcg_barrier_fix=True))
     (OUT/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
+    with (OUT/'angle_fluka_errors.csv').open('w',newline='') as f:
+        writer=csv.DictWriter(f,fieldnames=list(angles[0]));writer.writeheader();writer.writerows(angles)
     readme=['# 网格收敛、FLUKA误差与角度求解诊断汇编','',
             f'主文件：[convergence_and_error_report.pdf](convergence_and_error_report.pdf)，共{manifest["pages"]}页，收入{len(sources)}份专题PDF。','',
             '摘要含：深度/能量/角度的对FLUKA MAE/RMSE、曲线自差、误差标量的稳定阶、psi1/psi2阶、深度区间误差和深度极限估计。',
             '所有深度/能量共同500点误差已从已有曲线复算，与原metrics.csv一致；没有重跑GPU或改变物理输入。','',
+            '第7页补充2026-12-09已完成的组合网格：Nx=2000、Ng=1000、角度11×11、yz=20×20。',
+            'Total共同500点MAE/RMSE=0.795364/0.970509 pp；原生2000点=0.799217/0.975147 pp。',
+            '采用PCG同步修复后的验证通过结果；旧T、FLUKA S不变，不纳入原三方向的单因素稳定阶。','',
+            '第14页补齐均匀角度11×11、21×21、41×41的全域/平台MAE、RMSE并列表，含Total、Primary Eq.108、Secondary Eq.109和Primary continuous。',
+            '全域0<x≤40 cm；平台0<x<min(6 cm, FLUKA近端P50)，且参考剂量>10%。两者使用同一原生峰归一化，单位pp；数据见angle_fluka_errors.csv。','',
             '| 内容 | 页码 |','|---|---:|',f'| 综合摘要 | 4–{3+summary_n} |']
     for s in sections:
         readme.append(f'| {s["title"]} | {s["start_page"]}–{s["end_page"]} |')

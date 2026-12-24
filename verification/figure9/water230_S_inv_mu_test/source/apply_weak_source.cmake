@@ -1,0 +1,5 @@
+set(GENERATED_PROJECT "/home/xiaojin/projects/github/new-bfpn/verification/figure9/weak-source")
+set(bfp "${GENERATED_PROJECT}/src/bfpm_solver.cu")
+file(READ "${bfp}" bfp_text)
+include("/home/xiaojin/projects/github/new-bfpn/docs/projected_boltzmann/solver/cuda/patch_weak_source.cmake")
+file(WRITE "${bfp}" "${bfp_text}")

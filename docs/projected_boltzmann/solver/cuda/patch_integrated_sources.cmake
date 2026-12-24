@@ -269,3 +269,4 @@ include("${CMAKE_CURRENT_LIST_DIR}/patch_weak_source.cmake")
 
 write_source("${bfp}" "${bfp_text}")
 write_source("${energy}" "${energy_text}")
+include("${CMAKE_CURRENT_LIST_DIR}/patch_transport_cfl.cmake")
