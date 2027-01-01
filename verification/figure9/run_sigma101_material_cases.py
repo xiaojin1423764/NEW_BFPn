@@ -76,7 +76,7 @@ def tracks(out):
     return {BINS[80+j]: int(np.sum(group==j)) for j in range(1,5)}
 
 
-def fluka_one(job):
+def fluka_one(job, depth_bins=4000):
     case, beam, seed, histories, out = job
     out.mkdir(parents=True, exist_ok=True)
     if (out/'status.json').exists() and json.loads((out/'status.json').read_text())['complete']:
@@ -97,13 +97,13 @@ def fluka_one(job):
     birth_counts = tracks(out)
     _, diag, _, _ = read(out)
     assert all(diag[k]==0 for k in ('gen_101_ambiguous','gen_101_continuation','stack_101_without_match','primary_restarts_after_101')), diag
-    scores = {k:binary_dose(out/f'lineage001_fort.{u}',TALLY_NAMES[u])*DENSITY[material(case)] for u,k in BINS.items()}
+    scores = {k:binary_dose(out/f'lineage001_fort.{u}',TALLY_NAMES[u],depth_bins)*DENSITY[material(case)] for u,k in BINS.items()}
     assert all(np.isfinite(a).all() and a.min()>=0 for a in scores.values())
     np.testing.assert_allclose(sum(scores[k] for k in ('chart','backward','outside_chart','cutoff')),
                                scores['primary101'],rtol=3e-7,atol=2e-9)
     np.testing.assert_allclose(scores['primary101']+scores['remaining_protons'],scores['all_protons'],rtol=3e-7,atol=2e-9)
     assert np.min(scores['remaining_protons']-scores['beam_primary'])>=-1e-7
-    np.savetxt(out/'dose.csv',np.column_stack([(np.arange(4000)+.5)*.01,*scores.values()]),
+    np.savetxt(out/'dose.csv',np.column_stack([(np.arange(depth_bins)+.5)*.01,*scores.values()]),
                delimiter=',', comments='', header=','.join(('depth_cm',*scores)))
     write(out/'status.json', dict(state,complete=True,birth_counts=birth_counts,lineage=diag))
     print(f'FLUKA finished {case} {beam} MeV {seed}: {diag["events_101"]} primary code 101 events', flush=True)
@@ -170,9 +170,9 @@ def inputs(m):
 
 
 
-def write_birth_table(out, n, k, cut, ek, coverage, chart_width=2.0):
-    prob,frac,mu=project(48,384,n,chart_width)
-    prob2,frac2,_=project(24,192,n,chart_width)
+def write_birth_table(out, n, k, cut, ek, coverage, chart_width=2.0, *, acceptance_half_width=None):
+    prob,frac,mu=project(48,384,n,chart_width,acceptance_half_width=acceptance_half_width)
+    prob2,frac2,_=project(24,192,n,chart_width,acceptance_half_width=acceptance_half_width)
     rate=rates(k,cut,ek,frac)
     diff=float(np.abs(rate[:,:,4,0]-rates(k,cut,ek,frac2)[:,:,4,0]).max())
     assert diff<1.2e-4,diff
@@ -192,6 +192,7 @@ def write_birth_table(out, n, k, cut, ek, coverage, chart_width=2.0):
     np.savetxt(out/f'birth_axial_angle{n}{suffix}.csv',np.column_stack((CENTERS,coverage,rate[:,n*n//2].reshape(NG,-1))),
                delimiter=',',comments='',header=','.join(['energy_MeV','nearby_births','sample_path_cm',*keys]))
     return dict(sha256=digest(file),chart_width=chart_width,
+                acceptance_half_width=chart_width if acceptance_half_width is None else acceptance_half_width,
                 max_transport_rate_quad_diff_cm_inverse=diff,max_row_L1_quad_diff=l1)
 
 def prep(m):

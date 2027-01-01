@@ -15,10 +15,14 @@ EDGES = EMIN+np.arange(NG+1)*H
 LABELS = ('all', 'cutoff', 'backward', 'outside_chart', 'transported')
 
 
-def project(nc, nphi, n, chart_width=2.0):
+def project(nc, nphi, n, chart_width=2.0, *, acceptance_half_width=None):
     """Rotate uniform-in-solid-angle annuli and push probability onto Q1 nodes."""
     if not np.isfinite(chart_width) or chart_width <= 0:
         raise ValueError('chart_width must be finite and positive')
+    if acceptance_half_width is None:
+        acceptance_half_width = chart_width
+    if not np.isfinite(acceptance_half_width) or acceptance_half_width <= 0:
+        raise ValueError('acceptance_half_width must be finite and positive')
     du = chart_width/(n+1)
     na = n*n
     nodes = du*(np.arange(n)-(n-1)/2)
@@ -40,7 +44,7 @@ def project(nc, nphi, n, chart_width=2.0):
         for i in range(na):
             x,y,z=xyzout[i].reshape(-1,3).T
             forward=z>0
-            accept=forward & (np.abs(x)<=chart_width*z) & (np.abs(y)<=chart_width*z)
+            accept=forward & (np.abs(x)<=acceptance_half_width*z) & (np.abs(y)<=acceptance_half_width*z)
             uf=x[accept]/z[accept];vf=y[accept]/z[accept]
             outer=(np.abs(uf)>nodes[-1])|(np.abs(vf)>nodes[-1])
             fractions[b,i]=np.array([np.sum(forward),np.sum(accept),np.sum(outer)])/(nc*nphi)
@@ -75,15 +79,17 @@ def energy(samp,track):
         if path==0:
             assert not window.any()
             continue
-        t=ratio[window]*ein; c=band[window]; w=r[window,6]/path
+        t=ratio[window]*ein; c=band[window]; w=r[window,6]
         assert np.all((t>=0)&(t<EDGES[-1]))
         retain=t>=EMIN
-        raw[:,e,0]=np.bincount(c,weights=w,minlength=NC)
-        raw[:,e,1]=np.bincount(c,weights=t*w,minlength=NC)
-        cut[:,e,0]=np.bincount(c[~retain],weights=w[~retain],minlength=NC)
-        cut[:,e,1]=np.bincount(c[~retain],weights=t[~retain]*w[~retain],minlength=NC)
+        # Pool event weights before dividing by path; summing many copies of
+        # w/path separately can make independently binned totals drift apart.
+        raw[:,e,0]=np.bincount(c,weights=w,minlength=NC)/path
+        raw[:,e,1]=np.bincount(c,weights=t*w,minlength=NC)/path
+        cut[:,e,0]=np.bincount(c[~retain],weights=w[~retain],minlength=NC)/path
+        cut[:,e,1]=np.bincount(c[~retain],weights=t[~retain]*w[~retain],minlength=NC)/path
         targets=np.floor((t[retain]-EMIN)/H).astype(int)
-        k[:,:,e]=np.bincount(c[retain]*NG+targets,weights=w[retain],minlength=NC*NG).reshape(NC,NG)
+        k[:,:,e]=np.bincount(c[retain]*NG+targets,weights=w[retain],minlength=NC*NG).reshape(NC,NG)/path
         center_emb[e]=(r[window,4].size,path)
     np.testing.assert_allclose(k.sum(1)+cut[:,:,0],raw[:,:,0],atol=3e-16,rtol=0)
     # The energy score uses the energy-group centre for transported births.

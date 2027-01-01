@@ -30,7 +30,9 @@ def replace(s, old, new):
     return s.replace(old,new)
 
 
-def hooks(histories):
+def hooks(histories, acceptance_half_width=1):
+    if acceptance_half_width not in (1, 2):
+        raise ValueError('Expected birth acceptance half-width 1 or 2')
     base,stack=scorer(histories,True).split('\n      SUBROUTINE STUPRF ',1)
     common='''      INTEGER BCASE, BCODE
       DOUBLE PRECISION BX, BY, BZ
@@ -83,6 +85,9 @@ def hooks(histories):
  511     FORMAT(I10,2(',',I10),',',ES21.13)
       END IF
       IF (IJ.EQ.1.AND.LTRACK.EQ.1.AND.MREG.EQ.2.AND.''')
+    if acceptance_half_width == 2:
+        stack=replace(stack,'GT.TZFLK(NPFLKA).OR.', 'GT.2D0*TZFLK(NPFLKA).OR.')
+        stack=replace(stack,'GT.TZFLK(NPFLKA)) THEN', 'GT.2D0*TZFLK(NPFLKA)) THEN')
     base=replace(base,"         WRITE(73,'(A)') 'history,trackid,ltrack,x,y,z'",'''         WRITE(73,'(A)') 'history,trackid,ltrack,x,y,z,cohort' ''')
     base=replace(base,'''     &                 YTRACK(0),ZTRACK(0)
  505     FORMAT(I10,2(',',I10),3(',',ES21.13))''','''     &                 YTRACK(0),ZTRACK(0),ISPUSR(MKBMX2-2)
@@ -137,7 +142,7 @@ def deck(seed,histories):
     return replace(inp,'START       200000.0','\n'.join([*rows,f'START       {histories}.0']))
 
 
-def audit_tracks(out,seed):
+def audit_tracks(out,seed,acceptance_half_width=1):
     def load(d,k):
         return np.loadtxt(d/f'lineage001_{k}.csv',delimiter=',',skiprows=1,ndmin=2)
     ev,st,starts,tag=(load(out,k) for k in ('NUCLEAR_EVENTS','STACK_PROTONS','TRANSPORT_START','BIRTH_COHORT'))
@@ -149,7 +154,8 @@ def audit_tracks(out,seed):
     direct=st[primary]
     low=direct[:,8]<1
     x,y,z=direct[:,10:13].T
-    groups=np.where(low,4,np.where(z<=0,2,np.where((abs(x)>z)|(abs(y)>z),3,1)))
+    limit=acceptance_half_width*z
+    groups=np.where(low,4,np.where(z<=0,2,np.where((abs(x)>limit)|(abs(y)>limit),3,1)))
     want=np.column_stack([direct[:,0],direct[:,4],groups,direct[:,8]])
     np.testing.assert_array_equal(tag,want)
     expected={(int(r[0]),int(r[1])):int(r[2]) for r in tag}
@@ -158,7 +164,7 @@ def audit_tracks(out,seed):
     return {BINS[80+j]:int(np.sum(groups==j)) for j in range(1,5)}
 
 
-def binary_dose(path,name):
+def binary_dose(path,name,depth_bins=4000):
     # Native FLUKA 4-5.2, GNU Fortran record markers and a single USRBIN.
     b=path.read_bytes()
     cursor=0
@@ -172,16 +178,16 @@ def binary_dose(path,name):
     read(128)
     h=read(86)
     assert h[4:14].decode('ascii').strip()==name
-    dose=np.frombuffer(read(4000*4),dtype='<f4').astype(float)*64_000.
+    dose=np.frombuffer(read(depth_bins*4),dtype='<f4').astype(float)*64_000.
     assert cursor==len(b)
     return dose
 
 
-def run_one(work,seed,histories):
+def run_one(work,seed,histories,acceptance_half_width=1):
     out=work/str(seed)
     out.mkdir(parents=True)
     (out/'lineage.inp').write_text(deck(seed,histories))
-    (out/'lineage.f').write_text(hooks(histories))
+    (out/'lineage.f').write_text(hooks(histories,acceptance_half_width))
     env=dict(os.environ,FLUPRO=str(FLUKA),PATH=str(FLUKA/'bin')+os.pathsep+os.environ.get('PATH',''))
     def run(args,log):
         subprocess.run([str(FLUKA/'bin'/args[0]),*args[1:]],cwd=out,env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
@@ -191,7 +197,7 @@ def run_one(work,seed,histories):
             run(args,log)
     report=(out/'lineage001.out').read_text()
     assert 'Total CPU time used to follow all primary particles' in report
-    counts=audit_tracks(out,seed)
+    counts=audit_tracks(out,seed,acceptance_half_width)
     spec=importlib.util.spec_from_file_location('fluka_parser',EXTERNAL/'scripts/process_fluka_paper_outputs.py')
     parser=importlib.util.module_from_spec(spec)
     spec.loader.exec_module(parser)
@@ -219,7 +225,7 @@ def run_one(work,seed,histories):
     assert all(scores[k].sum()>0 for k in ('chart','backward','outside_chart','cutoff'))
     np.savetxt(out/'dose.csv',np.column_stack([depth,*scores.values()]),comments='',delimiter=',',
         header=','.join(['depth_cm',*scores]))
-    write(out/'status.json',dict(seed=seed,histories=histories,birth_counts=counts,
+    write(out/'status.json',dict(seed=seed,histories=histories,birth_counts=counts,acceptance_half_width=acceptance_half_width,
         dose_sha256=digest(out/'dose.csv'), inputs={k:digest(out/k) for k in ('lineage.inp','lineage.f','lineage_solver')},
         original_track_log_identical=True,total_dose_MeV_per_incident={k:float(a.sum()*.01) for k,a in scores.items()}))
     print(f'Completed seed {seed}: {counts}',flush=True)
@@ -229,10 +235,11 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('out',type=Path)
     p.add_argument('--pilot',action='store_true')
+    p.add_argument('--acceptance-half-width',type=int,choices=(1,2),default=1)
     a=p.parse_args()
     seeds=SEEDS[:1] if a.pilot else SEEDS
     with ThreadPoolExecutor(max_workers=len(seeds)) as pool:
-        list(pool.map(lambda seed:run_one(a.out.resolve(),seed,5000 if a.pilot else 200000),seeds))
+        list(pool.map(lambda seed:run_one(a.out.resolve(),seed,5000 if a.pilot else 200000,a.acceptance_half_width),seeds))
 
 
 if __name__=='__main__':
